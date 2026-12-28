@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14" fill="#1F2328">
+  <title id="title">Your app and the program that draws</title>
+  <desc id="desc">Two processes. hydra_viewport_host, with Hydra and a renderer, sends frames to your app. An adapter in your app shows them and sends back the pointer, the keys and the window's size. JSON messages go both ways.</desc>
+  <rect width="960" height="400" rx="12" fill="#FFFFFF"/>
+
+  <!-- The main process -->
+  <rect x="24" y="24" width="270" height="352" rx="12" fill="#E8F0FE" stroke="#3B6FD8" stroke-width="1.5"/>
+  <text x="44" y="56" font-size="17" font-weight="600">Your app</text>
+  <text x="44" y="78" fill="#57606A">the window and its controls</text>
+  <rect x="44" y="98" width="230" height="170" rx="10" fill="#FFFFFF" stroke="#3B6FD8"/>
+  <text x="58" y="124" font-weight="600">an adapter</text>
+  <text x="58" y="148" fill="#57606A">surface/electron/</text>
+  <text x="58" y="166" fill="#57606A">surface/rune/</text>
+  <text x="58" y="198">shows the frames</text>
+  <text x="58" y="224">starts the other program, and</text>
+  <text x="58" y="242">starts it again when it fails</text>
+  <text x="44" y="306">opens scenes, changes the view,</text>
+  <text x="44" y="324">picks, saves pictures</text>
+
+  <!-- The connection -->
+  <g stroke="#57606A" stroke-width="2">
+    <path d="M540,116 H300 M294,226 H534 M300,318 H534"/>
+  </g>
+  <path fill="#57606A" d="M295,116 l12,-6 v12 z M539,226 l-12,-6 v12 z M295,318 l12,-6 v12 z M539,318 l-12,-6 v12 z"/>
+  <g text-anchor="middle">
+    <text x="417" y="104" font-weight="600">frames</text>
+    <text x="417" y="138" font-size="12.5" fill="#57606A">Windows: shared Direct3D 11 textures</text>
+    <text x="417" y="155" font-size="12.5" fill="#57606A">Linux, macOS: pixels over a socket</text>
+    <text x="417" y="214" font-weight="600">pointer, keys, size</text>
+    <text x="417" y="306" font-weight="600">JSON messages</text>
+    <text x="417" y="340" font-size="12.5" fill="#57606A">hydra-host/PROTOCOL.md</text>
+  </g>
+
+  <!-- The host -->
+  <rect x="540" y="24" width="396" height="352" rx="12" fill="#FFF4E5" stroke="#D9822B" stroke-width="1.5"/>
+  <text x="560" y="56" font-size="17" font-weight="600">hydra_viewport_host</text>
+  <text x="560" y="78" fill="#57606A">a process without a window</text>
+  <rect x="556" y="98" width="154" height="258" rx="10" fill="#FFFFFF" stroke="#D9822B"/>
+  <text x="570" y="124" font-weight="600">surface/producer/</text>
+  <text x="570" y="150">frames out,</text>
+  <text x="570" y="168">input in</text>
+  <text x="570" y="200" fill="#57606A">no USD,</text>
+  <text x="570" y="218" fill="#57606A">no Hydra</text>
+  <path stroke="#57606A" stroke-width="2" d="M714,226 H732"/>
+  <path fill="#57606A" d="M711,226 l9,-5 v10 z M735,226 l-9,-5 v10 z"/>
+  <rect x="736" y="98" width="188" height="258" rx="10" fill="#FFFFFF" stroke="#D9822B"/>
+  <text x="748" y="124" font-weight="600">hydra-host/</text>
+  <text x="748" y="150">the USD scene, with your</text>
+  <text x="748" y="168">app's changes above it</text>
+  <text x="748" y="200">Hydra</text>
+  <text x="748" y="232">a render delegate: Storm,</text>
+  <text x="748" y="250">PrismRT or another one</text>
+  <text x="748" y="282">display transform,</text>
+  <text x="748" y="300">outline of the selection</text>
+</svg>

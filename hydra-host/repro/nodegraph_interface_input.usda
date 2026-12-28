@@ -1,0 +1,30 @@
+#usda 1.0
+(
+    defaultPrim = "Mat"
+)
+
+def Material "Mat"
+{
+    token outputs:surface.connect = </Mat/Surf.outputs:surface>
+
+    def Shader "Surf"
+    {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor.connect = </Mat/NG.outputs:out>
+        token outputs:surface
+    }
+
+    def NodeGraph "NG"
+    {
+        color3f inputs:tint = (0.8, 0.8, 0.8)
+        color3f outputs:out.connect = </Mat/NG/Inner.outputs:out>
+
+        def Shader "Inner"
+        {
+            uniform token info:id = "ND_multiply_color3"
+            color3f inputs:in1.connect = </Mat/NG.inputs:tint>
+            color3f inputs:in2 = (1, 1, 1)
+            color3f outputs:out
+        }
+    }
+}

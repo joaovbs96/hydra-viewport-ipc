@@ -1,0 +1,35 @@
+[package]
+name = "hydra-viewport-ipc-rune"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Shows the frames of a viewport surface producer in an app on the Rune UI framework"
+license = "Apache-2.0"
+repository = "https://github.com/joaovbs96/hydra-viewport-ipc"
+publish = false
+
+[features]
+# A stand-in producer for the tests of an app.
+testing = []
+
+[dependencies]
+# Rune has no releases: this is one revision of its `dev` branch. An app has to name the same one.
+rune = { git = "https://github.com/anomalyco/rune", rev = "0dec4efcb3ea2f101bf4a6f3124228cd5d084fc7", default-features = false, features = ["media"] }
+serde_json = "1"
+
+[dev-dependencies]
+# With the parts that open a window, for the example.
+rune = { git = "https://github.com/anomalyco/rune", rev = "0dec4efcb3ea2f101bf4a6f3124228cd5d084fc7" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }

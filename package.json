@@ -1,0 +1,24 @@
+{
+  "name": "hydra-viewport-ipc-electron",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A <hydra-viewport> element for Electron: shows the frames of a program of its own and sends it the input",
+  "license": "Apache-2.0",
+  "repository": "github:joaovbs96/hydra-viewport-ipc",
+  "main": "surface/electron/main.js",
+  "exports": {
+    ".": "./surface/electron/main.js",
+    "./preload.js": "./surface/electron/preload.js",
+    "./hydra-viewport.js": "./surface/electron/hydra-viewport.js"
+  },
+  "files": [
+    "surface/electron/main.js",
+    "surface/electron/wire.js",
+    "surface/electron/preload.js",
+    "surface/electron/hydra-viewport.js",
+    "NOTICE"
+  ],
+  "peerDependencies": {
+    "electron": ">=40"
+  }
+}

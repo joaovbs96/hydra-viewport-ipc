@@ -1,0 +1,12 @@
+{
+  "name": "hydra-viewport-ipc-electron-example",
+  "private": true,
+  "license": "Apache-2.0",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "43.4.1"
+  }
+}
