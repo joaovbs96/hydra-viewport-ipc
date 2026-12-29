@@ -177,7 +177,7 @@ fn a_stopped_producer_that_fails_is_an_error_in_the_log() {
 
 /// The test program of the real producer library, for frames in plain memory without a graphics card:
 /// `HVP_TEST_PRODUCER`, else the one that `surface/build.*` makes.
-fn test_producer() -> Option<PathBuf> {
+pub fn test_producer() -> Option<PathBuf> {
     let built = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../build/test_producer")
         .with_extension(std::env::consts::EXE_EXTENSION);

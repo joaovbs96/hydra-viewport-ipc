@@ -33,6 +33,8 @@ static bool CheckStructs()
     check("Release", &r, sizeof r, {0x07, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00});
     const uint32_t caps = kCapTexture | kCapCpu;  // version 2 tail after the 22 Welcome bytes
     check("Welcome caps", &caps, sizeof caps, {0x03, 0x00, 0x00, 0x00});
+    HandleHeader hh{kFenceHandle, 7, 0x0102030405060708};
+    check("HandleHeader", &hh, sizeof hh, {0x02, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01});
     Header h{22, kWelcome, 0};
     check("Header", &h, sizeof h, {0x16, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00});
     return ok;
@@ -76,6 +78,32 @@ static bool CheckWelcome()
     return ok;
 }
 
+// The end of a welcome with kCapDmabuf: what it says, and that nothing cut short, or too long, is taken.
+static bool CheckImportTarget()
+{
+    using namespace hvp::proto;
+    const std::vector<uint8_t> tail = {0x02, 0x00, '/', 's', 0x04, 0x00, 'c', 'a', 'r', 'd', 0x02, 0x00,
+                                       0x41, 0x52, 0x32, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                       0x41, 0x52, 0x32, 0x34, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
+    std::vector<uint8_t> body(sizeof(Welcome) + 4);
+    body.insert(body.end(), tail.begin(), tail.end());
+    hvp::detail::ImportTarget t;
+    bool ok = hvp::detail::ParseImportTarget(body, &t) && t.path == "/s" && t.node == "card" && t.formats.size() == 2 &&
+              t.formats[0] == std::pair<uint32_t, uint64_t>(0x34325241, 0) && t.formats[1].second == 0x0100000000000001;
+    for (size_t n = 0; n < body.size(); ++n) {
+        hvp::detail::ImportTarget cut;
+        ok = ok && !hvp::detail::ParseImportTarget({body.begin(), body.begin() + long(n)}, &cut);
+    }
+    // More formats, or a longer name, than there may be, with enough bytes for them.
+    std::vector<uint8_t> many(sizeof(Welcome) + 4 + 6 + 12 * 1025), node(sizeof(Welcome) + 4 + 6 + 256), path(node);
+    many[30] = 0x01; many[31] = 0x04;
+    node[29] = 0x01;
+    path[26] = 108;
+    for (const auto& tooLong : {many, node, path}) ok = ok && !hvp::detail::ParseImportTarget(tooLong, &t);
+    std::fprintf(stderr, "import target: %s\n", ok ? "ok" : "MISMATCH");
+    return ok;
+}
+
 // The values that the options take, and those that they refuse, also when nobody asks why.
 static bool CheckCommandLine()
 {
@@ -96,6 +124,10 @@ static bool CheckCommandLine()
     ok = ok && options.adapterLuid == 0x1a2b3c4d5e && options.vendorId == 4318 && options.shutdownLimits.stepMs == 0 && options.poolSize == 3;
     check({"--hvp-pipe", "a", "--hvp-pool", "100"}, true);
     ok = ok && options.poolSize == 16;
+    ok = ok && options.alphaAsked == hvp::Alpha::Premultiplied;
+    check({"--hvp-pipe", "a", "--hvp-alpha", "straight"}, true);
+    // The producer has to say itself that its pictures are so.
+    ok = ok && options.alphaAsked == hvp::Alpha::Straight && options.alpha == hvp::Alpha::Premultiplied;
     check({"--not-ours"}, false);
     check({"--hvp-pipe"}, false);
     for (const char* number : {"", "abc", "-1", "5s", " 5", "5000000000"}) check({"--hvp-pipe", "a", "--hvp-answer-limit", number}, false);
@@ -105,6 +137,6 @@ static bool CheckCommandLine()
 
 int main()
 {
-    const bool structs = CheckStructs(), welcome = CheckWelcome(), commandLine = CheckCommandLine();
-    return structs && welcome && commandLine ? 0 : 1;
+    const bool structs = CheckStructs(), welcome = CheckWelcome(), target = CheckImportTarget(), commandLine = CheckCommandLine();
+    return structs && welcome && target && commandLine ? 0 : 1;
 }

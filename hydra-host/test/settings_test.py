@@ -41,6 +41,20 @@ def Camera "Cam" {{
     double3 xformOp:translate = (0, 0, 8)
     uniform token[] xformOpOrder = ["xformOp:translate"]
 }}
+def Mesh "Wall" {{
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    point3f[] points = [(98, -2, 0), (102, -2, 0), (102, 2, 0), (98, 2, 0)]
+    color3f[] primvars:displayColor = [(0.9, 0.1, 0.1), (0.1, 0.9, 0.1), (0.1, 0.1, 0.9), (0.9, 0.9, 0.9)] (
+        interpolation = "vertex"
+    )
+    uniform token subdivisionScheme = "none"
+}}
+def Camera "Near" (
+    inherits = </Cam>
+) {{
+    double3 xformOp:translate = (100, 0, 4)
+}}
 def Scope "Render"
 {{
     def RenderSettings "Settings"
@@ -76,11 +90,11 @@ def png_pixels(data):
 
 
 class Session:
-    def __init__(self, host, scene):
+    def __init__(self, host, scene, *options):
         self.server = Server()
         self.err = tempfile.TemporaryFile()
         self.proc = subprocess.Popen([host, "--renderer", "HdPrismRendererPlugin", "--scene", scene,
-                                      "--hvp-pipe", self.server.path], stderr=self.err)
+                                      "--hvp-pipe", self.server.path, *options], stderr=self.err)
         self.guard = threading.Timer(LIMIT_S, self.proc.kill)  # a host that never answers ends the read
         self.guard.daemon = True
         self.guard.start()
@@ -199,6 +213,22 @@ def main():
             head = s.save(os.path.join(folder, name))[:4]
             assert head == (b"\xff\xd8\xff\xe0" if name.endswith("jpg") else b"\x76\x2f\x31\x01"), (name, head)
         print("a hidden background stays transparent, with straight colour at the edges")
+        wall = s.picture(s.call("viewport", camera="/Near", clear=[0, 0, 0, 0])["rev"])
+        assert set(wall[3::4]) == {255} and len(set(wall)) > 16, "the wall does not fill the picture"
+        rc, err = s.end()
+        assert rc == 0, (rc, err[-2000:])
+        # The same for the frames of an app that multiplies the colours itself.
+        s = Session(os.path.abspath(args.host), scene, "--hvp-alpha", "straight")
+        frame = s.picture(s.call("viewport", camera="/Cam", clear=[0, 0, 0, 0])["rev"])
+        pixels = [tuple(frame[i:i + 4]) for i in range(0, len(frame), 4)]
+        face = pixels[len(pixels) // 2 + 32]
+        edges = [p for p in pixels if 64 <= p[3] < 255]
+        assert face[3] == 255 and pixels[0] == (0, 0, 0, 0) and edges, (face, pixels[0], len(edges))
+        worst = max(abs(p[c] - face[c]) for p in edges for c in range(3))
+        assert worst <= 3, (worst, face, edges[:4])
+        print("frames with straight alpha have the colour of the face at its edges")
+        assert s.picture(s.call("viewport", camera="/Near")["rev"]) == wall, "an opaque picture changes"
+        print("an opaque picture stays the same")
         rc, err = s.end()
         assert rc == 0, (rc, err[-2000:])
     print("settings: the scene's /Render/Settings stays out, the app's values arrive and go")

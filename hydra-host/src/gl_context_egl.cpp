@@ -1,6 +1,6 @@
 // Linux: an EGL OpenGL 4.5 compatibility context with no window, on the first EGL device that can make
-// one (no display server needed), else on the default display. Surfaceless when supported, else current
-// on a 16x16 pbuffer.
+// one (no display server needed), else on the default display. Current on a 16x16 pbuffer, or surfaceless
+// where there is none.
 #include "gl_context.h"
 
 #include <EGL/egl.h>
@@ -61,11 +61,12 @@ bool TryDisplay(EGLDisplay dpy, std::string const &name, Binding &out, std::stri
                                      EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_COMPATIBILITY_PROFILE_BIT, EGL_NONE};
     c.rc = eglCreateContext(dpy, config, EGL_NO_CONTEXT, contextAttribs);
     if (c.rc == EGL_NO_CONTEXT) return fail("GL 4.5 compatibility context creation failed");
-    if (!HasExtension(eglQueryString(dpy, EGL_EXTENSIONS), "EGL_KHR_surfaceless_context")) {
-        EGLint const pbufferAttribs[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
-        c.surface = eglCreatePbufferSurface(dpy, config, pbufferAttribs);
-        if (c.surface == EGL_NO_SURFACE) return fail("eglCreatePbufferSurface failed");
-    }
+    // Storm's culling on the graphics card draws without a framebuffer of its own: with no surface that is an error, and
+    // every object is culled.
+    EGLint const pbufferAttribs[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+    c.surface = eglCreatePbufferSurface(dpy, config, pbufferAttribs);
+    if (c.surface == EGL_NO_SURFACE && !HasExtension(eglQueryString(dpy, EGL_EXTENSIONS), "EGL_KHR_surfaceless_context"))
+        return fail("eglCreatePbufferSurface failed");
     if (!eglMakeCurrent(dpy, c.surface, c.surface, c.rc)) return fail("eglMakeCurrent failed");
     out = c;
     return true;
@@ -114,5 +115,6 @@ HiddenGlContext::~HiddenGlContext()
 
 void HiddenGlContext::MakeCurrent()
 {
+    eglBindAPI(EGL_OPENGL_API);  // eglReleaseThread, which a driver can call, takes this away too
     eglMakeCurrent(_display, _surface, _surface, _context);
 }

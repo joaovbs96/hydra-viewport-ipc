@@ -31,11 +31,18 @@ function texture(id) {
 }
 
 const electron = {
-  app: Object.assign(new EventEmitter(), { cards: [], getGPUInfo: async () => ({ gpuDevice: electron.app.cards }) }),
+  pixmaps: new Map(),  // the imported ones, by the descriptor, which is the id of the texture
+  driver: '',  // the name that WebGL gives
+  app: Object.assign(new EventEmitter(), { cards: [], getAppMetrics: () => [{ type: 'Browser', pid: 1 }, { type: 'GPU', pid: 2 }], getGPUInfo: async () => ({ gpuDevice: electron.app.cards }) }),
   ipcMain: new EventEmitter(),
   sharedTexture: {
     subtle: {
-      importSharedTexture: ({ handle }) => texture(Number(handle.ntHandle.readBigUInt64LE())),
+      importSharedTexture: ({ handle: { ntHandle, ioSurface, nativePixmap } }) => {
+        if (!nativePixmap) return texture(Number((ntHandle || ioSurface).readBigUInt64LE()));
+        const { planes: [plane], modifier } = nativePixmap;
+        electron.pixmaps.set(plane.fd, { ...plane, modifier });
+        return texture(plane.fd);
+      },
       finishTransferSharedTexture: ({ id }) => texture(id),
     },
   },
@@ -46,13 +53,17 @@ Module._load = (id, ...rest) => (id === 'electron' ? electron : load(id, ...rest
 // A canvas that keeps what was drawn: with WebGL a texture's id or the bytes of the rows, without it the picture.
 class Canvas extends EventTarget {
   drawn = [];
+  uniforms = {};
   constructor(hasWebGL = true) { super(); this.hasWebGL = hasWebGL; }
   getContext(type) {
     if (type === '2d') return { putImageData: (image) => this.drawn.push(image) };
     if (!this.hasWebGL) return null;
-    let source;
-    const known = { isContextLost: () => false, getProgramParameter: () => true,
-      texImage2D: (...args) => { source = args.at(-1).id; }, texSubImage2D: (...args) => { source = args.at(-1); },
+    let source, premultiply = false;  // as a setting of WebGL, for what is uploaded
+    const known = { isContextLost: () => false, getProgramParameter: () => true, getParameter: () => electron.driver,
+      pixelStorei: (name, value) => { if (name === 'UNPACK_PREMULTIPLY_ALPHA_WEBGL') premultiply = value; },
+      texImage2D: (...args) => { source = args.at(-1).id; this.premultiplied = premultiply; },
+      texSubImage2D: (...args) => { source = args.at(-1); this.premultiplied = premultiply; },
+      getUniformLocation: (_program, name) => name, uniform1i: (name, value) => { this.uniforms[name] = value; },
       drawArrays: () => { this.drawn.push(source); } };
     return new Proxy(known, { get: (target, name) => target[name] || (/^[A-Z]/.test(name) ? name : () => ({})) });
   }
@@ -144,4 +155,21 @@ async function until(condition, ms = 20000) {
   }
 }
 
-module.exports = { CHANNEL, Window, electron, sleep, sockets, textures, until };
+const RED = [0, 0, 255, 255], GREEN = [0, 255, 0, 255], BLUE = [255, 0, 0, 255], WHITE = [255, 255, 255, 255];  // as bgra8
+
+// Draws shared frames of the test producer until one has this size, and checks its pixels: the squares in the corners and the
+// number of the frame. read(id, width, height) gives the rows of a texture.
+async function assertPicture({ window, host, element }, width, height, read) {
+  do await window.drawNext(element); while (element.frames.at(-1).width !== width);
+  const { frame, mode } = element.frames.at(-1);
+  assert.deepEqual([mode, host.mode, host.fallbackReason], ['texture', 'texture', '']);
+  const rows = read(element.canvas.drawn.at(-1), width, height);  // what the stand-in for the import got
+  assert.equal(rows.length, 4 * width * height);
+  const pixel = (x, y) => [...rows.subarray(4 * (y * width + x), 4 * (y * width + x) + 4)];
+  assert.deepEqual([pixel(30, 5), pixel(width - 5, 5), pixel(30, height - 5), pixel(width - 5, height - 5)], [RED, GREEN, BLUE, WHITE]);
+  const digits = [1, 5].flatMap((x) => pixel(x, 0).slice(0, 3).reverse().map((value) => value / 17));  // two cells of the stamp
+  assert.equal(digits.reduce((number, digit) => 16 * number + digit), frame, 'the picture is that of the frame');
+  return frame;
+}
+
+module.exports = { CHANNEL, Window, assertPicture, electron, sleep, sockets, textures, until };

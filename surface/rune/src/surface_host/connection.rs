@@ -38,6 +38,14 @@ impl Shared {
         if matches!(kind, proto::POOL | proto::CPU_FRAME) && conn.leaving.load(Ordering::Acquire) {
             return;
         }
+        // Before its hello nobody knows from which process its pictures come.
+        if matches!(kind, proto::POOL | proto::FRAME) && !conn.welcomed.load(Ordering::Acquire) {
+            return;
+        }
+        #[cfg(unix)]
+        if matches!(kind, proto::POOL | proto::FRAME) {
+            self.keep_cpu(conn);
+        }
         match kind {
             // Only the first one counts.
             proto::HELLO if !conn.welcomed.load(Ordering::Acquire) => {
@@ -46,6 +54,9 @@ impl Shared {
             }
             proto::POOL => {
                 if let Some((p, _)) = proto::split_json(body) {
+                    if p["alpha"] != "straight" && !conn.dark_edges.swap(true, Ordering::AcqRel) {
+                        self.logln("the shared pictures have no straight alpha: half transparent parts are too dark");
+                    }
                     self.on_pool(conn, &p);
                 }
             }
@@ -71,6 +82,12 @@ impl Shared {
             proto::MODE => {
                 if let Some((j, _)) = proto::split_json(body) {
                     self.logln(&format!("producer mode {j}"));
+                    // Its own change. One that was asked for is known here before the answer comes.
+                    #[cfg(unix)]
+                    if j["mode"] == "cpu" {
+                        conn.sends_cpu.store(true, Ordering::Release);
+                        self.use_cpu(j["why"].as_str().unwrap_or("producer sends CPU frames"), false);
+                    }
                 }
             }
             _ => {}
@@ -80,7 +97,12 @@ impl Shared {
     fn on_hello(&self, conn: &Arc<Conn>, h: &serde_json::Value) {
         let adapter = h["adapter"].as_str().unwrap_or("").to_string();
         self.logln(&format!("hello {h}"));
-        let (version, caps) = match proto::agree(h) {
+        #[cfg(windows)]
+        let (ours, target) = (proto::CAP_TEXTURE | proto::CAP_CPU, proto::ImportTarget::default());
+        #[cfg(unix)]
+        let ours = self.caps();
+        #[cfg_attr(windows, allow(unused_mut))]
+        let (version, mut caps) = match proto::agree(h, ours) {
             Ok(a) => a,
             Err(why) => {
                 lock(&self.st).fatal = Some(why);
@@ -88,11 +110,19 @@ impl Shared {
                 return;
             }
         };
-        if caps & proto::CAP_TEXTURE == 0 {
+        let here = ours & proto::CAP_SHARED != 0;
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut why = if here { "producer sends CPU frames only" } else { "no texture import" }.to_string();
+        #[cfg(unix)]
+        let target = self.open_handles(conn, h, &mut caps).unwrap_or_else(|e| {
+            why = e;
+            Default::default()
+        });
+        if caps & proto::CAP_SHARED == 0 {
             let mut st = lock(&self.st);
             if !st.cpu {
                 st.cpu = true;
-                st.reason = "producer sends CPU frames only".into();
+                st.reason = why;
             }
         }
         // The producer must render on the adapter Rune presents with, or the import cannot work.
@@ -107,7 +137,15 @@ impl Shared {
             }
             (st.view, st.cpu)
         };
-        let w = proto::welcome(version, caps, std::process::id(), cpu, &view);
+        if cfg!(unix) {
+            let way = if cpu {
+                format!("through the connection: {}", lock(&self.st).reason)
+            } else {
+                "on the graphics card, without a copy through memory".into()
+            };
+            self.logln(&format!("frames come {way}"));
+        }
+        let w = proto::welcome(version, caps, std::process::id(), cpu, &view, &target);
         conn.pipe.write_all(&proto::message(proto::WELCOME, &w));
         conn.welcomed.store(true, Ordering::Release);
         self.tell_changes(conn, view);

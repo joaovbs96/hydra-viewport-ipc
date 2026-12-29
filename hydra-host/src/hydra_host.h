@@ -86,6 +86,7 @@ public:
     // Premultiplied colour AOVs: unpremultiply, colour-correct, premultiply again (rgb = 0 where a = 0).
     // Active with opt-in alpha, a displayed colour AOV and a display transform other than disabled.
     bool AlphaAware() const;
+    bool straightAlpha = false;     // ColorTexture has straight colours, for an app that multiplies them itself
     bool straightForFile = false;   // set while a file is drawn: AlphaAware whatever the clear value
     // Lights that are not in the scene, for renderers that take them. None by default.
     void SetHostLights(PXR_NS::GlfSimpleLightingContextRefPtr const &lighting);
@@ -118,7 +119,7 @@ public:
     void FinishDrawing() { _gl.MakeCurrent(); _gl.Finish(); }
     // Releases the renderer, the stage and Hgi; the destructor does it when it was not done, then releases the context.
     void Close();
-    // The colour texture before the outline was composited.
+    // The colour texture before the outline was composited, premultiplied.
     PXR_NS::HgiTextureHandle RawColorTexture() const;
 
     std::string GlInfo() const { return _gl.Describe(); }
@@ -133,6 +134,8 @@ private:
     void ApplyDisplayTransform();
     void ApplyColorClearValue();
     void AlphaPass(bool premultiply);
+    // Draws `src` into `target`, made to fit, with its colours multiplied with their alpha or divided by it.
+    void DrawAlpha(PXR_NS::HgiTextureHandle const &src, PXR_NS::HgiTextureHandle &target, bool premultiply);
     // Shows the current AOV through its mapping (aov_display.h) in place of Hydra's visualisation. False when the
     // AOV has none, or its texture is not the floats the mapping reads.
     bool AovPass();
@@ -164,9 +167,10 @@ private:
     PXR_NS::HdxTaskControllerSceneIndexRefPtr _tc;
     std::unique_ptr<RenderControl> _rc;
     std::unique_ptr<SelectionOutline> _outline;  // composited at the end of Render
-    PXR_NS::HgiTextureHandle _published;  // the outline composite of the last Render, or null
+    PXR_NS::HgiTextureHandle _published;  // the outline composite or the straight colours of the last Render, or null
     std::unique_ptr<FullscreenPass> _alphaPass;
     PXR_NS::HgiTextureHandle _alphaTex;   // target of the alpha passes, handed to the tasks as `color`
+    PXR_NS::HgiTextureHandle _straightTex;  // the last picture with straight colours
     std::unique_ptr<FullscreenPass> _aovPass;
     PXR_NS::HgiTextureHandle _aovTex;     // target of the AOV pass, handed on as `color`
     AovRange _sceneRange;                 // the stage's bounds, for world positions

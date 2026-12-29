@@ -16,7 +16,7 @@ The version of these messages is 1 (`protocol` in the reply to `discover`).
 | `--usda <slot>=<file>` | Fills a slot (see `usda`) before the first frame. Can be repeated. |
 | `--setting <name>=<value>` | Writes a render setting (see [Render settings](#render-settings)): `true` and `false` as a bool, whole numbers of 32 bits as an int, other numbers as a float, anything else as a string. Can be repeated. |
 | `--headlight` | Starts with the headlight on. |
-| `--no-interop` | Windows: reads every frame back from OpenGL instead of copying it on the graphics card. |
+| `--no-interop` | Reads every frame back instead of copying it on the graphics card. |
 | `--sync-timing` | Windows: waits for the graphics card before and after each copy, so that `bl` in the frame's metadata is the time of the copy itself. |
 | `--hvp-...` | The viewport surface's own options. |
 
@@ -76,7 +76,7 @@ The stage is shown at its start time code, or at 0 if it has none.
 
 The reply has `displayMode`, the mode in use. When the host cannot show the view, that is `sRGB` and `displayError` says why. A view that needs tables which Hydra cannot apply is converted, in memory, to a single 3D table.
 
-With an alpha below 1 in `clear`, the picture has transparent parts. Its colours are then premultiplied, and the display transform works on the colours without alpha.
+With an alpha below 1 in `clear`, the picture has transparent parts. The display transform then works on the colours without alpha. Afterwards the colours are multiplied with their alpha, unless the app asks for straight ones: see [Frames](#frames).
 
 Some AOVs have values that are no colours. The host maps them, by their name:
 
@@ -120,7 +120,7 @@ The reply has `path`, `format`, `aov`, `width`, `height`, `channels` and `ms`.
 - **`renderer {settings?}`** builds the renderer again. `settings` maps names to values that the new renderer gets before it sees any prim. The render settings below apply after that. The reply has `renderer`, `rebuildMs` and, for values that are no single number, text or bool, their names in `skipped`.
 - **`invoke {command, args?}`** runs a command of the renderer. `args` maps names to single values.
 - **`ping`** does nothing. Its reply shows that the host is answering.
-- **`stats`** returns measurements: `renders` and `executeMsMean` (runs of Hydra's tasks), `presented` (frames sent), `acquireMisses` (times when no shared texture was free), `bridgeFrames`, `bridgeMsMean` and `blitMsMean` (frames copied on the graphics card), `cpuPathFrames` (frames read back), `gpuWaitMsMean` (the wait for the graphics card before a frame is sent), `cpuMode` (frames go through memory), `interop` (OpenGL and Direct3D share textures), `gpuGl` (the OpenGL version and device), `processCpuMs`, and the renderer's own statistics as text in `renderStats` and as JSON in `renderStatsJson`.
+- **`stats`** returns measurements: `renders` and `executeMsMean` (runs of Hydra's tasks), `presented` (frames sent), `acquireMisses` (times when no shared texture was free), `bridgeFrames`, `bridgeMsMean` and `blitMsMean` (frames copied on the graphics card), `cpuPathFrames` (frames read back), `gpuWaitMsMean` (the wait for the graphics card before a frame is sent), `cpuMode` (frames go through memory), `interop` (the graphics card copies the frames: OpenGL and Direct3D share textures, or OpenGL or Metal fills the shared picture), `gpuGl` (the OpenGL version and device), `processCpuMs`, and the renderer's own statistics as text in `renderStats` and as JSON in `renderStatsJson`.
 
 ## Render settings
 
@@ -154,6 +154,12 @@ Messages that no request asked for have `event` and no `re`:
 
 ## Frames
 
+A frame is a picture that both programs share on the graphics card, or its pixels in the connection. The two sides agree on that at the start, and `cpuMode` in the reply to `stats` says which it is. When pictures cannot be shared, or can no longer be, the pixels go through the connection, and the reason is in the message `kMode`. [How the frames travel](../surface/README.md#how-the-frames-travel) has the conditions.
+
+On macOS the shared pictures are IOSurfaces, which the host sends to a Mach port that it inherits from the app: [Take IOSurfaces](../surface/README.md#take-iosurfaces-in-an-adapter-of-your-own) has the rules. On Linux they are dma-bufs, whose descriptors go through a second socket: [Take dma-bufs](../surface/README.md#take-dma-bufs-in-an-adapter-of-your-own) has the rules.
+
+The colours of a frame are multiplied with their alpha, as shown and not as linear light. With the option `--hvp-alpha straight` the host divides them by it again as its last step, for an app that multiplies them itself when it draws; the Rune adapter adds that option. The member `alpha` of `kPool` and `kCpuFrame` says which it is, `premultiplied` or `straight`; without it, the colours are premultiplied. Straight colours are 0 where alpha is 0, so light that a renderer adds without any alpha is only in premultiplied ones. What `save` writes does not depend on the option.
+
 Every frame comes with a JSON object:
 
 | Member | Meaning |
@@ -169,6 +175,15 @@ Every frame comes with a JSON object:
 | `br`, `bl` | The time to get the picture out of Hydra, and the part of it for the copy on the graphics card. |
 | `via` | `interop` for a copy on the graphics card, `cpu` for a picture read back. |
 | `stats` | The renderer's own statistics, those that JSON can hold. |
+
+When frames come too slowly, these times say where the host waits. On macOS `br` ends only when the graphics card has filled the picture, and `bl` is the time the card worked on it. There is no limit on that wait: the card could still write into a picture that the app already shows.
+
+- A long `ex`: the renderer or Hydra's tasks.
+- A long `br` with a short `bl`: on macOS the copy waits on the graphics card behind other work, such as the renderer's or the app's.
+- A long `bl`: the copy itself.
+- None of them is long, but `acquireMisses` in the reply to `stats` grows: the app holds all the shared pictures.
+
+Take the times from many frames, at the same size, and compare them with those of a host that was started with `--no-interop`.
 
 ## Exit codes
 

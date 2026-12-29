@@ -18,18 +18,13 @@ impl Shared {
         if !lock(&self.st).view.visible || (fmt != "bgra8" && fmt != "rgba8") {
             return;
         }
-        let mut px = sent.to_vec();
-        if fmt == "rgba8" {
-            for p in px.chunks_exact_mut(4) {
-                p.swap(0, 2);
-            }
-        }
+        let straight = f["alpha"] == "straight";
+        let px = for_rune(sent, fmt == "rgba8", straight);
         {
             let mut st = lock(&self.st);
             // The body becomes the newest frame; the reader gets the previous frame's buffer.
-            if let Some(old) =
-                st.last_cpu.replace(CpuFrame { body: std::mem::take(body), at, w, h, bottom_up, rgba: fmt == "rgba8" })
-            {
+            let frame = CpuFrame { body: std::mem::take(body), at, w, h, bottom_up, rgba: fmt == "rgba8", straight };
+            if let Some(old) = st.last_cpu.replace(frame) {
                 *body = old.body;
             }
             self.remember(&mut st, seq, f, w, h);
@@ -74,6 +69,11 @@ impl Shared {
 
     /// Asks the producer for frames as pixels from now on.
     pub fn fallback(&self, reason: &str) {
+        self.use_cpu(reason, true);
+    }
+
+    /// Takes only frames as pixels from now on; `ask` when the producer does not know that yet.
+    pub fn use_cpu(&self, reason: &str, ask: bool) {
         {
             let mut st = lock(&self.st);
             if st.cpu {
@@ -85,7 +85,9 @@ impl Shared {
         }
         self.logln(&format!("falling back to CPU frames: {reason}"));
         self.surface.set_error(None);
-        self.send(proto::SET_MODE, &[1]);
+        if ask {
+            self.send(proto::SET_MODE, &proto::set_mode(true, reason));
+        }
         (self.sink)(Event::Status);
     }
 
@@ -130,6 +132,39 @@ pub fn picture_bytes(w: u32, h: u32) -> Option<usize> {
     (w as usize).checked_mul(h as usize)?.checked_mul(4)
 }
 
+/// Multiplies the colours of four bytes each with their alpha, the fourth.
+pub fn multiply(px: &mut [u8]) {
+    each_colour(px, |c, a| (c * a + 127) / 255);
+}
+
+/// Takes the alpha out of colours that are multiplied with it: Rune multiplies them once more.
+fn divide(px: &mut [u8]) {
+    each_colour(px, |c, a| (c * 255 + a / 2) / a.max(1));
+}
+
+fn each_colour(px: &mut [u8], change: impl Fn(u32, u32) -> u32) {
+    for p in px.chunks_exact_mut(4).filter(|p| p[3] != 255) {
+        let a = p[3].into();
+        for c in &mut p[..3] {
+            *c = change((*c).into(), a).min(255) as u8;
+        }
+    }
+}
+
+/// Rows as Rune takes them: in BGRA order, their colours not multiplied with their alpha.
+fn for_rune(rows: &[u8], rgba: bool, straight: bool) -> Vec<u8> {
+    let mut px = rows.to_vec();
+    if !straight {
+        divide(&mut px);
+    }
+    if rgba {
+        for p in px.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
+    }
+    px
+}
+
 fn wall_us() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0)
 }
@@ -137,6 +172,42 @@ fn wall_us() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colours_are_multiplied_with_their_alpha_and_back() {
+        let straight = [255, 128, 0, 128, 7, 8, 9, 255, 10, 20, 30, 0];
+        let mut px = straight;
+        multiply(&mut px);
+        assert_eq!(px, [128, 64, 0, 128, 7, 8, 9, 255, 0, 0, 0, 0]);
+        divide(&mut px);
+        assert_eq!(px[..8], straight[..8]);
+        // Brighter than its alpha, as a glow.
+        let mut glow = [200, 0, 0, 100];
+        divide(&mut glow);
+        assert_eq!(glow, [255, 0, 0, 100]);
+    }
+
+    #[test]
+    fn a_snapshot_is_as_over_black_with_either_alpha() {
+        let h = crate::testing::start(crate::Config::new("no-such-producer"), |_| {});
+        for (alpha, px, black) in
+            [(None, [128, 64, 0, 128], [128, 64, 0]), (Some("straight"), [255, 128, 0, 128], [128, 64, 0])]
+        {
+            let f = serde_json::json!({ "seq": 1, "w": 1, "h": 1, "fmt": "rgba8", "alpha": alpha });
+            h.0.on_cpu_frame(&f, &mut px.to_vec(), 0);
+            assert_eq!(h.snapshot().unwrap().px, [black[0], black[1], black[2], 255], "{alpha:?}");
+        }
+        h.stop();
+    }
+
+    #[test]
+    fn rune_gets_straight_colours_from_either_alpha() {
+        // The colour 200 120 40 with half the alpha, in both orders.
+        assert_eq!(for_rune(&[100, 60, 20, 128], true, false), [40, 120, 199, 128]);
+        assert_eq!(for_rune(&[20, 60, 100, 128], false, false), [40, 120, 199, 128]);
+        assert_eq!(for_rune(&[200, 120, 40, 128], true, true), [40, 120, 200, 128]);
+        assert_eq!(for_rune(&[40, 120, 200, 128], false, true), [40, 120, 200, 128]);
+    }
 
     #[test]
     fn the_size_of_a_picture_does_not_wrap() {

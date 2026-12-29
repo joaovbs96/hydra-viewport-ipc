@@ -1,22 +1,25 @@
 'use strict';
 // The Electron adapter's part for the main process. A SurfaceHost runs the producer of one <hydra-viewport> element. It passes
-// the frames to the page, as shared textures on Windows and as rows of pixels elsewhere, and the page's input to the producer.
+// the frames to the page, as shared textures or as rows of pixels, and the page's input to the producer.
 const { app, ipcMain, sharedTexture } = require('electron');
 const { EventEmitter } = require('node:events');
 const cp = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
-const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
+const share = require('./share.js');
 const wire = require('./wire.js');
 
 const WINDOWS = process.platform === 'win32';
+const LINUX = process.platform === 'linux';
 const CHANNEL = 'hydra-viewport';  // of all messages to and from preload.js
 const TICK_MS = 500;
 const GPU_RESTART_MS = 1000;  // for Electron's GPU process to come back
 const MAX_SIDE = 16384;  // of a frame, as in the producer
+const FENCE_MS = 1000;  // for the graphics card to finish a picture that the producer has sent
+const MAX_LATE_FRAMES = 5;  // in a row, then CPU frames: a renderer can keep the card busy for longer than one limit
 const MAX_CPU_FRAMES = 2;  // on their way to the page at a time
 
 // The limits are in milliseconds, 0 for none.
@@ -27,7 +30,7 @@ const DEFAULTS = {
   poolSize: 6,              // frames that can be on their way, 2 to 16
   format: 'bgra8',          // or rgba8, rgba16f
   colorSpace: 'srgb',       // or linear, p3
-  forceCpu: false,          // no shared textures on Windows either
+  forceCpu: false,          // no shared textures
   helloTimeoutMs: 60000,    // for the producer to start and connect
   firstFrameTimeoutMs: 0,   // then for its first frame, while the window shows: it may be opening a large scene
   slotTimeoutMs: 1500,      // for the page to give a texture back while it goes on drawing
@@ -58,8 +61,7 @@ function listen(onConnection) {
   let folder = '';
   let name = `\\\\.\\pipe\\hvp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`;
   if (!WINDOWS) {
-    const temporary = Buffer.byteLength(os.tmpdir()) < 80 ? os.tmpdir() : '/tmp';  // a socket's path has at most 103 bytes
-    folder = fs.mkdtempSync(path.join(temporary, 'hvp-'));
+    folder = share.makeFolder();
     name = path.join(folder, 's');
   }
   return new Promise((resolve, reject) => {
@@ -84,6 +86,12 @@ async function electronCard() {
   }
 }
 
+// The process that draws for all windows. 0 when there is none now.
+function gpuProcess() {
+  const process = app.getAppMetrics().find(({ type }) => type === 'GPU');
+  return process ? process.pid : 0;
+}
+
 // Throws for a number that the producer would refuse at each of its starts, and for one that it would change.
 function checkNumbers({ poolSize, shutdownLimitsMs }) {
   const check = (name, value, low, high) => {
@@ -106,6 +114,18 @@ function releaseTextures(textures) {
   for (const texture of textures.splice(0)) { try { texture.release(); } catch { /* the GPU process is gone */ } }
 }
 
+// The pictures that a channel gave stay until their imports are gone.
+function releasePool(pool) {
+  releaseTextures(pool.textures);
+  if (pool.pictures) for (const picture of pool.pictures.splice(0)) picture.release();
+}
+
+function ntHandle(handle) {
+  const bytes = Buffer.alloc(8);
+  bytes.writeBigUInt64LE(BigInt(handle));
+  return { ntHandle: bytes };
+}
+
 // Events: 'state' with its name, 'failed' with the reason (see onEnd) when the host gives up, and 'fallback' with the reason
 // for CPU frames.
 class SurfaceHost extends EventEmitter {
@@ -122,18 +142,21 @@ class SurfaceHost extends EventEmitter {
     }
     this.state = 'idle';       // idle, starting, running, restarting, failed or stopped
     this.stopped = false;
-    this.canShare = WINDOWS && !this.options.forceCpu;
+    this.canShare = !this.options.forceCpu && (WINDOWS || share.isAvailable(this.log));
     this.mode = this.canShare ? 'texture' : 'cpu';
     this.fallbackReason = '';
     this.view = { width: 1280, height: 720, dpr: 1, visible: false };
     this.page = null;          // the number of the element that shows this host, see preload.js
+    this.driver = '';          // that draws the page, see preload.js
     this.pageVisible = false;
     this.windowVisible = true;
     this.run = null;           // the producer that runs, see start()
     this.failures = 0;         // producers in a row that failed
     this.failure = null;       // the last one, when the host has given up
     this.retryTimer = null;
-    this.pool = null;          // the producer's message of its textures, with their imports (textures) and its number for the page
+    // The producer's message of its textures, with their imports (textures), its number for the page, and the pictures of the
+    // channel.
+    this.pool = null;
     this.pools = 0;            // that the page got so far
     this.retired = new Map();  // earlier pools that the page may still use, by number
     this.gpuTimer = null;      // while Electron's GPU process restarts
@@ -152,6 +175,14 @@ class SurfaceHost extends EventEmitter {
   async start() {
     const run = {
       server: null, child: null, conn: null, hello: null, framed: false,
+      // For the pictures of its textures where they do not come as handles, see share.js. Also while the frames come as rows:
+      // retryTexture() can change that.
+      channel: null,
+      driver: this.driver,  // that the channel is for
+      channelError: '',  // why there is none, although there could be
+      waiting: 0,       // frames whose picture is not finished
+      shown: Promise.resolve(),  // when the last one of these is
+      lateFrames: 0,    // in a row, whose picture was not finished in time
       endReason: '',    // set once it was asked to end
       waitMs: 0,        // awake time since the start, the hello, the first frame or that request
       modeRequests: 0,  // without an answer
@@ -168,7 +199,12 @@ class SurfaceHost extends EventEmitter {
     }, TICK_MS);
     try {
       run.server = await listen((socket) => this.onConnection(run, socket));
-      const card = this.mode === 'texture' ? await electronCard() : null;
+      if (this.canShare && !WINDOWS) {
+        let channel = null;
+        try { channel = await share.open(this.log, this.driver, gpuProcess()); } catch (e) { run.channelError = String(e); }
+        if (this.run === run) run.channel = channel; else if (channel) channel.close();
+      }
+      const card = this.mode === 'texture' && !run.channel ? await electronCard() : null;
       if (this.run === run) this.spawn(run, card); else run.server.close();
     } catch (e) {
       this.onEnd(run, { reason: run.server ? 'spawn-error' : 'pipe-error', detail: String(e), final: true });
@@ -186,8 +222,9 @@ class SurfaceHost extends EventEmitter {
     const isName = path.basename(o.producerPath) === o.producerPath;
     const program = isName ? o.producerPath : path.resolve(o.producerPath);
     // Detached: Windows would end it together with the app, in the middle of its work on the graphics card.
-    const child = cp.spawn(program, args.map(String), { cwd: isName ? undefined : path.dirname(program), env: o.env,
+    const start = () => cp.spawn(program, args.map(String), { cwd: isName ? undefined : path.dirname(program), env: o.env,
       stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: true });
+    const child = run.channel ? run.channel.spawn(start) : start();
     run.child = child;
     child.on('error', (e) => {
       this.log('producer:', String(e));
@@ -252,6 +289,7 @@ class SurfaceHost extends EventEmitter {
     clearInterval(run.timer);
     if (run.server) run.server.close();
     if (run.conn) run.conn.destroy();
+    if (run.channel) run.channel.close();
     this.dropPool();
     run.ended.resolve();
     if (this.stopped) return;
@@ -301,6 +339,7 @@ class SurfaceHost extends EventEmitter {
     const { run } = this;
     this.stop();
     if (run && run.server) run.server.close();
+    if (run && run.channel) run.channel.close();  // its folder would stay
   }
 
   setState(state, more) {
@@ -339,11 +378,11 @@ class SurfaceHost extends EventEmitter {
       const { json, rows } = wire.parse(body);
       if (!run.framed && (type === from.frame || type === from.cpuFrame)) { run.framed = true; run.waitMs = 0; }
       if (type === from.hello) this.onHello(run, json);
-      else if (type === from.pool) this.onPool(json);
-      else if (type === from.frame) this.onFrame(json);
+      else if (type === from.pool) this.onPool(run, json);
+      else if (type === from.frame) this.onFrame(run, json);
       else if (type === from.cpuFrame) this.onCpuFrame(json, rows);
       else if (type === from.log) this.log('producer:', json.text);
-      else if (type === from.mode) this.onMode(run, json.mode);
+      else if (type === from.mode) this.onMode(run, json);
     } catch (e) {
       this.log(`message ${type} of the producer:`, String(e));
     }
@@ -356,17 +395,22 @@ class SurfaceHost extends EventEmitter {
 
   onHello(run, hello) {
     if (run.endReason || run.hello) return;
-    if (hello.v !== wire.VERSION) {
-      this.log(`the producer needs version ${hello.v} of the protocol, this adapter has ${wire.VERSION}`);
+    const { v, vmax = v } = hello;
+    if (!(v <= wire.MAX_VERSION && vmax >= wire.MIN_VERSION)) {
+      this.log(`the producer has versions ${v} to ${vmax} of the protocol, this adapter ${wire.MIN_VERSION} to ${wire.MAX_VERSION}`);
       this.endRun('protocol-mismatch');
       return;
     }
     this.log(`connected to process ${hello.pid} on ${hello.adapter}`);
-    if (!(hello.capsMask & wire.CAP_TEXTURE)) this.fallback('no-textures');
+    const shared = run.channel ? run.channel.cap : wire.CAP_TEXTURE;
+    // Only version 2 can say that this side takes the pictures of a channel.
+    const version = run.channel ? Math.min(vmax, wire.MAX_VERSION) : Math.max(v, wire.MIN_VERSION);
+    if (run.channelError) this.fallback(`no-textures: ${run.channelError.slice(0, 200)}`);
+    else if (!(hello.capsMask & shared) || (run.channel && version < 2)) this.fallback('no-textures');
     run.hello = hello;
     run.waitMs = 0;
-    this.send(wire.welcome(this.view, this.mode === 'cpu'));
-    if (this.mode === 'texture') this.checkCard(run);
+    this.send(wire.welcome(this.view, this.mode === 'cpu', version, wire.CAP_CPU | shared, run.channel?.target));
+    if (this.mode === 'texture' && !run.channel) this.checkCard(run);
     this.setState('running');
   }
 
@@ -380,18 +424,31 @@ class SurfaceHost extends EventEmitter {
   }
 
   // The answer to a request, of which only the last one counts, or a change to CPU frames by the producer itself.
-  onMode(run, mode) {
+  onMode(run, { mode, why }) {
     if (run.modeRequests > 0) run.modeRequests--;
-    if (run.modeRequests === 0 && mode === 'cpu') this.fallback('no-textures');
+    if (run.modeRequests === 0 && mode === 'cpu') this.fallback(why ? `no-textures: ${String(why).slice(0, 200)}` : 'no-textures');
   }
 
   // ------------------------------------------------------------------ frames in shared textures
-  onPool(message) {
-    if (this.mode !== 'texture') return;
+  onPool(run, message) {
+    let pictures = null;
+    if (run.channel) {
+      // Also those that nobody needs any more: the next ones come after them.
+      try {
+        pictures = run.channel.take(run.hello.pid, message);
+      } catch (e) {
+        this.fallback(`import-error: ${String(e).slice(0, 120)}`);
+        return;
+      }
+    }
+    if (this.mode !== 'texture') {
+      if (pictures) for (const picture of pictures) picture.release();
+      return;
+    }
     const old = this.pool;
     if (old && this.page && old.textures.length) this.retired.set(old.number, old);  // until the page lets go of it
-    else if (old) releaseTextures(old.textures);
-    this.pool = { ...message, textures: [], number: 0 };
+    else if (old) releasePool(old);
+    this.pool = { ...message, textures: [], pictures, number: 0 };
     if (!this.gpuTimer) this.showPool();
   }
 
@@ -399,7 +456,10 @@ class SurfaceHost extends EventEmitter {
   showPool() {
     const { pool } = this;
     try {
-      if (!pool.textures.length) for (const handle of pool.handles) pool.textures.push(this.importTexture(pool, handle));
+      if (!pool.textures.length) {
+        const handles = pool.pictures ? pool.pictures.map((picture) => picture.handle) : pool.handles.map(ntHandle);
+        for (const handle of handles) pool.textures.push(this.importTexture(pool, handle));
+      }
       pool.number = ++this.pools;
       this.toPage('pool', pool.number, pool.textures.map((texture) => texture.startTransferSharedTexture()));
     } catch (e) {
@@ -408,16 +468,51 @@ class SurfaceHost extends EventEmitter {
   }
 
   importTexture(pool, handle) {
-    const ntHandle = Buffer.alloc(8);
-    ntHandle.writeBigUInt64LE(BigInt(handle));
     const size = { width: pool.w, height: pool.h };
     return sharedTexture.subtle.importSharedTexture({ pixelFormat: pool.format, codedSize: size, visibleRect: { x: 0, y: 0, ...size },
-      colorSpace: COLOR_SPACES[pool.colorSpace], timestamp: 0, handle: { ntHandle } });
+      colorSpace: COLOR_SPACES[pool.colorSpace], timestamp: 0, handle });
   }
 
-  onFrame(frame) {
+  // Every fence is taken, also that of a frame that nobody sees: the next one comes after it.
+  onFrame(run, frame) {
+    let fence = null;
+    if (frame.fence) {
+      try {
+        fence = run.channel.takeFence(run.hello.pid, frame);
+      } catch (e) {
+        this.send(wire.release(frame.gen, frame.slot));
+        this.fallback(`import-error: ${String(e).slice(0, 120)}`);
+        return;
+      }
+    }
+    if (!fence && !run.waiting) { this.showFrame(frame); return; }
+    run.waiting++;
+    run.shown = run.shown.then(() => this.finishFrame(run, frame, fence));  // one after the other: only one thread waits
+  }
+
+  // Waits for the picture, then shows it. Never throws: the frames that follow would wait for ever.
+  async finishFrame(run, frame, fence) {
+    let error = '';
+    try {
+      if (fence && this.run === run && this.mode === 'texture') error = await fence.wait(FENCE_MS); else if (fence) fence.release();
+    } catch (e) {
+      error = String(e);
+    }
+    run.waiting--;
+    if (this.run !== run) return;
+    try {
+      if (!error) { run.lateFrames = 0; this.showFrame(frame); return; }
+      if (++run.lateFrames >= MAX_LATE_FRAMES) this.fallback(`import-error: ${error}`);
+      else this.refresh();  // the picture before it stays, and this one may have been the last
+    } catch (e) {
+      this.log(`frame ${frame.seq}:`, String(e));
+    }
+    this.send(wire.release(frame.gen, frame.slot));
+  }
+
+  showFrame(frame) {
     const { pool } = this;
-    if (pool && pool.gen === frame.gen && pool.textures.length && this.toPage('frame', frame, pool.number)) {
+    if (pool && pool.gen === frame.gen && pool.textures.length && this.toPage('frame', { ...frame, alpha: pool.alpha }, pool.number)) {
       this.slots.set(`${pool.number}:${frame.slot}`, { gen: frame.gen, slot: frame.slot, sentAt: Date.now(), drawn: this.drawn });
     } else {
       this.send(wire.release(frame.gen, frame.slot));
@@ -436,7 +531,7 @@ class SurfaceHost extends EventEmitter {
     const pool = this.retired.get(number);
     if (!pool) return;
     this.retired.delete(number);
-    releaseTextures(pool.textures);
+    releasePool(pool);
   }
 
   // A page that draws other frames but keeps a texture would leave the producer without any.
@@ -450,19 +545,26 @@ class SurfaceHost extends EventEmitter {
   takeBackFrames() {
     for (const frame of this.slots.values()) this.send(wire.release(frame.gen, frame.slot));
     this.slots.clear();
-    for (const pool of this.retired.values()) releaseTextures(pool.textures);
+    for (const pool of this.retired.values()) releasePool(pool);
     this.retired.clear();
     this.cpuFrames = 0;
     this.nextCpuFrame = null;
   }
 
   dropPool() {
+    const { pool } = this;
+    this.dropImports();
+    this.pool = null;
+    if (pool) releasePool(pool);
+  }
+
+  // The page and this process let go of the textures. The producer's pictures stay, for another import.
+  dropImports() {
     this.takeBackFrames();
     clearTimeout(this.gpuTimer);
     this.gpuTimer = null;
     if (!this.pool) return;
     releaseTextures(this.pool.textures);
-    this.pool = null;
     this.toPage('pool', 0, []);
   }
 
@@ -471,8 +573,7 @@ class SurfaceHost extends EventEmitter {
     const { pool } = this;
     if (!pool) return;
     this.log('the GPU process is gone: the textures are imported again');
-    this.dropPool();
-    this.pool = pool;
+    this.dropImports();
     this.gpuTimer = setTimeout(() => {
       this.gpuTimer = null;
       this.showPool();
@@ -480,31 +581,40 @@ class SurfaceHost extends EventEmitter {
     }, GPU_RESTART_MS);
   }
 
-  // CPU frames from now on, as on Linux and macOS.
+  // CPU frames from now on.
   fallback(reason) {
     if (this.mode === 'cpu') return;
     this.log('CPU frames instead of textures:', reason);
     this.mode = 'cpu';
     this.fallbackReason = reason;
     this.dropPool();
-    this.requestMode();
+    this.requestMode(reason);
     this.sendStatus();
     this.emit('fallback', reason);
   }
+
+  // Electron can draw on another graphics card after its GPU process has ended. The pictures would stay empty there.
+  setDriver(driver) {
+    this.driver = driver;
+    if (this.changedCard()) this.fallback(`adapter-mismatch: the page is drawn by "${driver}" now`);
+  }
+
+  changedCard() { return LINUX && this.run !== null && this.run.driver !== this.driver; }
 
   // Shared textures again after a fallback, where the system has them.
   retryTexture() {
     if (this.mode === 'texture' || !this.canShare) return;
     this.mode = 'texture';
     this.fallbackReason = '';
+    if (this.changedCard()) { this.restart(); return; }
     this.requestMode();
     this.sendStatus();
   }
 
-  requestMode() {
+  requestMode(reason = '') {
     if (!this.run || !this.run.hello) return;
     this.run.modeRequests++;
-    this.send(wire.setMode(this.mode === 'cpu'));
+    this.send(wire.setMode(this.mode === 'cpu', this.run.channel ? reason : ''));
   }
 
   // ------------------------------------------------------------------ frames as rows of pixels
@@ -528,8 +638,9 @@ class SurfaceHost extends EventEmitter {
   }
 
   // An element shows this host from now on. It has nothing of what an earlier one got, also after a reload.
-  attach(page, view, visible) {
+  attach(page, view, visible, driver = '') {
     this.page = page;
+    this.setDriver(driver);
     this.takeBackFrames();
     this.setView(view);
     const wasVisible = this.view.visible;
@@ -596,6 +707,8 @@ function checkedView(view) {
   };
 }
 
+const checkedDriver = (driver) => (typeof driver === 'string' ? driver.slice(0, 200) : '');
+
 const FROM_PAGE = {
   detach: (host) => host.detach(),
   view: (host, view) => host.setView(checkedView(view)),
@@ -603,6 +716,7 @@ const FROM_PAGE = {
   input: (host, event) => host.send(wire.input(event)),
   app: (host, bytes) => { if (bytes instanceof Uint8Array && bytes.length <= wire.MAX_MESSAGE) host.send(wire.app(bytes)); },
   drawn: (host) => { host.drawn++; host.send(wire.ready()); },
+  driver: (host, driver) => host.setDriver(checkedDriver(driver)),
   refresh: (host) => host.refresh(),
   'slot-free': (host, number, slot) => host.onSlotFree(number, slot),
   'pool-free': (host, number) => host.onPoolFree(number),
@@ -620,10 +734,10 @@ function onPageMessage(event, page, name, ...args) {
   // Only the window's own document may use a viewport, not a frame inside it. A null sender is gone.
   if (typeof page !== 'string' || !event.senderFrame || event.senderFrame.parent) return;
   if (name === 'attach') {
-    const [id, view, visible] = args;
+    const [id, view, visible, driver] = args;
     const host = findHost(event.sender, (h) => h.id === id);
     if (!host) event.sender.send(CHANNEL, page, 'status', { state: 'no-host' });
-    else if (host.page !== page) host.attach(page, checkedView(view), visible === true);
+    else if (host.page !== page) host.attach(page, checkedView(view), visible === true, checkedDriver(driver));
     return;
   }
   const host = findHost(event.sender, (h) => h.page === page);

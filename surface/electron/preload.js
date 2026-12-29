@@ -12,17 +12,18 @@ void main() {
   uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
   gl_Position = vec4(uv * 2.0 - 1.0, 0.0, 1.0);
 }`;
-// uv.y is 0 at the bottom of the canvas, and at the first row of the texture. The colours of a frame are multiplied with their
-// alpha, the curve of sRGB is for those that are not.
+// uv.y is 0 at the bottom of the canvas, and at the first row of the texture. The canvas takes colours that are multiplied with
+// their alpha, as those of most frames are. The curve of sRGB is for those that are not.
 const FRAGMENT_SHADER = `#version 300 es
 precision highp float;
 uniform sampler2D tex;
-uniform bool bottomUp, bgra, linear, keepAlpha;
+uniform bool bottomUp, bgra, linear, straight, keepAlpha;
 in vec2 uv;
 out vec4 color;
 void main() {
   vec4 c = texture(tex, bottomUp ? uv : vec2(uv.x, 1.0 - uv.y));
   if (bgra) c = c.bgra;
+  if (straight) c.rgb *= c.a;
   if (!keepAlpha) c.a = 1.0;
   if (linear && c.a > 0.0) {
     vec3 v = c.rgb / c.a;
@@ -33,7 +34,7 @@ void main() {
 }`;
 const toSrgb = (v) => (v > 0.0031308 ? 1.055 * v ** (1 / 2.4) - 0.055 : 12.92 * v);
 
-// Draws frames into a canvas. A frame is the producer's message (w, h, bottomUp, cs and, with rows, fmt).
+// Draws frames into a canvas. A frame is the producer's message (w, h, bottomUp, cs, alpha and, with rows, fmt).
 class Painter {
   constructor(canvas) {
     this.canvas = canvas;
@@ -42,6 +43,12 @@ class Painter {
   }
 
   isLost() { return Boolean(this.gl && this.gl.isContextLost()); }
+
+  // The driver that draws, in ANGLE's words. Empty when it is not known.
+  driver() {
+    const names = this.gl && this.gl.getExtension('WEBGL_debug_renderer_info');
+    return (names && this.gl.getParameter(names.UNMASKED_RENDERER_WEBGL)) || '';
+  }
 
   // Also for a context that has come back: it has lost everything.
   prepare() {
@@ -59,7 +66,7 @@ class Painter {
     gl.useProgram(program);
     gl.bindVertexArray(gl.createVertexArray());
     this.uniforms = {};
-    for (const name of ['bottomUp', 'bgra', 'linear', 'keepAlpha']) this.uniforms[name] = gl.getUniformLocation(program, name);
+    for (const name of ['bottomUp', 'bgra', 'linear', 'straight', 'keepAlpha']) this.uniforms[name] = gl.getUniformLocation(program, name);
     this.videoTexture = this.createTexture();
     this.rowsTexture = null;
     this.rowsKey = '';
@@ -84,13 +91,17 @@ class Painter {
     if (gl.drawingBufferColorSpace !== colorSpace) gl.drawingBufferColorSpace = gl.unpackColorSpace = colorSpace;
     if (videoFrame) {
       gl.bindTexture(gl.TEXTURE_2D, this.videoTexture);
+      // Chromium takes a video frame's colours as multiplied with their alpha, and divides them by it without this.
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoFrame);  // converts to the colour space above
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     } else {
       this.upload(frame, rows);
     }
     gl.uniform1i(this.uniforms.bottomUp, frame.bottomUp);
     gl.uniform1i(this.uniforms.bgra, !videoFrame && frame.fmt === 'bgra8');
     gl.uniform1i(this.uniforms.linear, !videoFrame && frame.cs === 'linear');
+    gl.uniform1i(this.uniforms.straight, frame.alpha === 'straight');
     gl.uniform1i(this.uniforms.keepAlpha, keepAlpha);
     gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -124,8 +135,10 @@ class Painter {
     for (let y = 0, i = 0; y < h; y++) {
       let at = 4 * w * (frame.bottomUp ? h - 1 - y : y);
       for (let x = 0; x < w; x++, i += 4, at += 4) {
-        const alpha = keepAlpha ? Math.min(1, from[at + 3] * scale) : 1;
-        const k = scale / (alpha || 1);  // the canvas takes colours that are not multiplied with their alpha
+        const own = Math.min(1, from[at + 3] * scale);
+        const alpha = keepAlpha ? own : 1;
+        // This canvas takes colours that are not multiplied with their alpha.
+        const k = (frame.alpha === 'straight' ? own : 1) * scale / (alpha || 1);
         to[i] = 255 * encode(from[at + red] * k);
         to[i + 1] = 255 * encode(from[at + 1] * k);
         to[i + 2] = 255 * encode(from[at + blue] * k);
@@ -165,7 +178,7 @@ class Viewport {
 
   send(name, ...args) { ipcRenderer.send(CHANNEL, this.number, name, ...args); }
 
-  attach() { this.send('attach', this.id, this.view, this.visible); }
+  attach() { this.send('attach', this.id, this.view, this.visible, this.painter.driver()); }
 
   detach() {
     viewports.delete(this.number);
@@ -202,6 +215,7 @@ class Viewport {
       clearTimeout(this.restoreTimer);
       this.painter.prepare();
       this.contextLost = false;
+      this.send('driver', this.painter.driver());  // the GPU process may have another one now
       this.send('refresh');
     });
   }
@@ -215,6 +229,7 @@ class Viewport {
       const canvas = document.createElement('canvas');
       this.canvas.replaceWith(canvas);
       this.setCanvas(canvas);
+      if (!this.contextLost) this.send('driver', this.painter.driver());
       this.send('refresh');
     }, CONTEXT_RESTORE_MS);
   }

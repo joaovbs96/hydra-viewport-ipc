@@ -1,5 +1,9 @@
 // Test producer for the viewport surface: an animated pattern with a frame stamp in pixels, drawn
 // with D3D11 (Windows) or on the CPU (--cpu; the only mode on Linux and macOS). --no-gpu: no graphics device at all.
+// --alpha: a band in the middle row has the alpha 0, 32, 128 and 255, each 60 pixels wide, with the colour 200 120 40. The part
+// with alpha 0 has a colour too: 60 30 10 when the colours are multiplied with their alpha, which adds light.
+// --share-files (Linux and macOS) shares the pictures as descriptors of files, which stand in for dma-bufs.
+// --share-surfaces (macOS) shares them as IOSurfaces, drawn on the CPU.
 // The stamp (frame number and clock) lets the receiver detect torn, stale or dropped frames.
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -10,6 +14,9 @@
 #include <d3d11_1.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -18,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -25,12 +33,15 @@
 #include <vector>
 
 #include "hydra_viewport_producer.h"
+#ifdef __APPLE__
+#include "hydra_viewport_iosurface.h"
+#endif
 
 #ifdef _WIN32
 using Microsoft::WRL::ComPtr;
 
 static const char* kHlsl = R"(
-cbuffer C : register(b0) { float time; float flip; float w; float h; float4 cell[6]; };
+cbuffer C : register(b0) { float time; float flip; float w; float h; float4 cell[6]; float alpha; };
 float4 VS(uint id : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {
   float2 p = float2((id << 1) & 2, id & 2);
   uv = p;
@@ -49,13 +60,20 @@ float4 PS(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
   if (p.x >= w - 60 && py < 60) c = float3(0, 1, 0);
   if (p.x >= 24 && p.x < 84 && py >= h - 60) c = float3(0, 0, 1);
   if (p.x >= w - 60 && py >= h - 60) c = float3(1, 1, 1);
+  if (alpha > 0 && p.x >= 24 && p.x < 264 && py >= h / 2 - 10 && py < h / 2 + 10) {
+    int part = (int)((p.x - 24) / 60);
+    float a = part == 0 ? 0 : part == 1 ? 32 : part == 2 ? 128 : 255;
+    c = float3(200, 120, 40);
+    if (alpha < 2) c = part == 0 ? float3(60, 30, 10) : floor(c * a / 255 + 0.5);
+    return float4(c, a) / 255;
+  }
   return float4(c, 1);
 }
 )";
 
 #endif
 
-struct Cb { float time, flip, w, h; float cell[6][4]; };
+struct Cb { float time, flip, w, h; float cell[6][4]; float alpha, unused[3]; };  // alpha: 0 opaque, 1 premultiplied, 2 straight
 
 // The pixel shader above, per pixel on the CPU, into 8-bit RGBA or BGRA rows.
 static void DrawPatternCpu(const Cb& c, bool bgra, uint8_t* rows, size_t pitch)
@@ -68,7 +86,7 @@ static void DrawPatternCpu(const Cb& c, bool bgra, uint8_t* rows, size_t pitch)
         const float py = c.flip > 0.5f ? float(h - 1 - y) : float(y);
         for (uint32_t x = 0; x < w; ++x) {
             const float px = float(x);
-            float r, g, b;
+            float r, g, b, a = 1;
             if (px < 24) { const float* k = c.cell[int(px / 4)]; r = k[0]; g = k[1]; b = k[2]; }
             else {
                 const float t = px / c.w * 0.6f + c.time * 0.01f;
@@ -83,12 +101,19 @@ static void DrawPatternCpu(const Cb& c, bool bgra, uint8_t* rows, size_t pitch)
                 if (px >= c.w - 60 && py < 60) { r = 0; g = 1; b = 0; }
                 if (px >= 24 && px < 84 && py >= c.h - 60) { r = 0; g = 0; b = 1; }
                 if (px >= c.w - 60 && py >= c.h - 60) { r = 1; g = 1; b = 1; }
+                if (c.alpha > 0 && px < 264 && py >= c.h / 2 - 10 && py < c.h / 2 + 10) {
+                    const int part = int((px - 24) / 60);
+                    a = float(part == 0 ? 0 : part == 1 ? 32 : part == 2 ? 128 : 255) / 255.f;
+                    r = 200 / 255.f; g = 120 / 255.f; b = 40 / 255.f;
+                    if (c.alpha < 2 && part) { r *= a; g *= a; b *= a; }
+                    else if (c.alpha < 2) { r = 60 / 255.f; g = 30 / 255.f; b = 10 / 255.f; }
+                }
             }
             const uint8_t R = uint8_t(sat(r) * 255.f + 0.5f), G = uint8_t(sat(g) * 255.f + 0.5f), B = uint8_t(sat(b) * 255.f + 0.5f);
             d[4 * x + 0] = bgra ? B : R;
             d[4 * x + 1] = G;
             d[4 * x + 2] = bgra ? R : B;
-            d[4 * x + 3] = 255;
+            d[4 * x + 3] = uint8_t(a * 255.f + 0.5f);
         }
     }
 }
@@ -104,6 +129,58 @@ static bool Flag(int argc, char** argv, const char* name)
     return false;
 }
 
+#ifndef _WIN32
+// Pictures in files without a name. A stride and an offset that are not those of tight rows.
+class SharedFiles final : public hvp::BufferSource {
+public:
+    static constexpr uint32_t kArgb8888 = 0x34325241, kAbgr8888 = 0x34324241, kOffset = 64;
+    SharedFiles(uint32_t failAt, std::string adapter) : failAt_(failAt), adapter_(std::move(adapter)) {}
+    ~SharedFiles() override { while (!pools_.empty()) Drop(pools_.begin()->first); }
+    Kind BufferKind() const override { return Kind::Dmabuf; }
+    std::string AdapterName() const override { return adapter_; }
+    std::string RenderNode() const override { return "/dev/dri/test"; }
+    bool Make(uint32_t gen, uint32_t w, uint32_t h, hvp::PixelFormat format, uint32_t count, const std::vector<hvp::ImportFormat>&,
+              hvp::SharedPictures* out, std::string* error) override
+    {
+        if (gen == failAt_) { *error = "no pictures, as asked"; return false; }
+        out->fourcc = format == hvp::PixelFormat::Bgra8 ? kArgb8888 : kAbgr8888;
+        auto& files = pools_[gen];
+        const uint32_t stride = w * 4 + 32;
+        for (uint32_t i = 0; i < count; ++i) {
+            std::FILE* f = std::tmpfile();
+            const size_t size = kOffset + size_t(stride) * h;
+            void* at = f && ftruncate(fileno(f), off_t(size)) == 0 ? mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(f), 0) : MAP_FAILED;
+            if (at == MAP_FAILED) { if (f) std::fclose(f); Drop(gen); *error = "no file"; return false; }
+            files.push_back({f, static_cast<uint8_t*>(at), size, stride});
+            hvp::SharedBuffer b;
+            b.fd = fileno(f);
+            b.stride = stride;
+            b.offset = kOffset;
+            out->buffers.push_back(b);
+        }
+        return true;
+    }
+    void Drop(uint32_t gen) override
+    {
+        for (File& f : pools_[gen]) { munmap(f.at, f.size); std::fclose(f.file); }
+        pools_.erase(gen);
+        std::fprintf(stderr, "pool %u dropped\n", gen);
+    }
+    uint8_t* Rows(const hvp::Slot& s, size_t* pitch)
+    {
+        const File& f = pools_.at(s.gen)[size_t(s.index)];
+        *pitch = f.stride;
+        return f.at + kOffset;
+    }
+
+private:
+    struct File { std::FILE* file; uint8_t* at; size_t size; uint32_t stride; };
+    std::map<uint32_t, std::vector<File>> pools_;
+    const uint32_t failAt_;
+    const std::string adapter_;
+};
+#endif
+
 // For the shutdown tests: a step that never ends, or that fills an output nobody reads.
 static void Hang(const std::string& how)
 {
@@ -116,8 +193,10 @@ int main(int argc, char** argv)
     hvp::Options opt;
     std::string err;
     if (!hvp::ParseCommandLine(argc, argv, &opt, &err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+    opt.alpha = opt.alphaAsked;  // the pattern is drawn so
     const double fps = std::atof(Arg(argc, argv, "--fps", "60").c_str());
     const bool bottomUp = Flag(argc, argv, "--bottom-up");
+    const bool partly = Flag(argc, argv, "--alpha");
     const std::string hang = Arg(argc, argv, "--hang", "");  // gpu, output
     const bool fail = Flag(argc, argv, "--fail");  // the last GPU work fails
     const int busyMs = std::atoi(Arg(argc, argv, "--busy", "0").c_str());  // the first frame takes this long
@@ -129,6 +208,14 @@ int main(int argc, char** argv)
     const bool cpuDraw = opt.cpuOnly || Flag(argc, argv, "--cpu");
 #else
     const bool cpuDraw = true;
+    SharedFiles files(uint32_t(std::atoi(Arg(argc, argv, "--fail-pool", "0").c_str())),  // this pool cannot be made
+                      Arg(argc, argv, "--adapter", ""));
+    if (Flag(argc, argv, "--share-files")) opt.buffers = &files;
+#ifdef __APPLE__
+    hvp::IOSurfaceSource surfaces;
+    if (Flag(argc, argv, "--share-surfaces")) opt.buffers = &surfaces;
+#endif
+    const bool fences = Flag(argc, argv, "--fence");  // a descriptor with each shared frame
 #endif
 
     auto surf = hvp::Surface::Create(opt, &err);
@@ -188,7 +275,7 @@ int main(int argc, char** argv)
             case hvp::EventType::Shutdown: std::fprintf(stderr, "shutdown: %s\n", ev.reason.c_str()); running = false; exitCode = ev.exitCode; break;
             case hvp::EventType::Visibility: visible = ev.visible; std::fprintf(stderr, "visibility %d\n", int(visible)); break;
             case hvp::EventType::Resize: std::fprintf(stderr, "resize %ux%u\n", ev.width, ev.height); break;
-            case hvp::EventType::ModeChanged: std::fprintf(stderr, "mode cpu=%d\n", int(ev.cpuMode)); break;
+            case hvp::EventType::ModeChanged: std::fprintf(stderr, "mode cpu=%d %s\n", int(ev.cpuMode), ev.reason.c_str()); break;
             case hvp::EventType::App: {
                 std::string s = "echo:" + std::string(ev.app.begin(), ev.app.end());
                 surf->SendApp(s.data(), s.size());
@@ -225,10 +312,25 @@ int main(int argc, char** argv)
         c.flip = bottomUp ? 1.f : 0.f;
         c.w = float(slot.width);
         c.h = float(slot.height);
+        c.alpha = !partly ? 0.f : opt.alpha == hvp::Alpha::Straight ? 2.f : 1.f;
         int digits[18];
         for (int i = 0; i < 6; ++i) digits[i] = int((frame >> (20 - 4 * i)) & 0xf);
         for (int i = 0; i < 12; ++i) digits[6 + i] = int(((t0 & 0xffffffffffffull) >> (44 - 4 * i)) & 0xf);
         for (int k = 0; k < 6; ++k) for (int j = 0; j < 3; ++j) c.cell[k][j] = float(digits[k * 3 + j] * 17) / 255.f;
+#ifndef _WIN32
+#ifdef __APPLE__
+        if (IOSurfaceRef s = surfaces.Picture(slot)) {
+            IOSurfaceLock(s, 0, nullptr);
+            DrawPatternCpu(c, slot.format == hvp::PixelFormat::Bgra8, static_cast<uint8_t*>(IOSurfaceGetBaseAddress(s)), IOSurfaceGetBytesPerRow(s));
+            IOSurfaceUnlock(s, 0, nullptr);
+        } else
+#endif
+        if (!slot.pixels) {
+            size_t pitch = 0;
+            uint8_t* rows = files.Rows(slot, &pitch);
+            DrawPatternCpu(c, slot.format == hvp::PixelFormat::Bgra8, rows, pitch);
+        } else
+#endif
         if (cpuDraw) {
             const size_t pitch = size_t(slot.width) * 4;
             cpuPixels.resize(pitch * slot.height);
@@ -261,6 +363,12 @@ int main(int argc, char** argv)
         char meta[96];
         std::snprintf(meta, sizeof meta, "{\"t0\":%llu,\"inputs\":%llu}", static_cast<unsigned long long>(t0), static_cast<unsigned long long>(inputs));
         info.metadata = meta;
+#ifndef _WIN32
+        if (fences && opt.buffers == &files && !slot.pixels) {
+            int ends[2];
+            if (pipe(ends) == 0) { close(ends[1]); info.fence = ends[0]; }  // readable from the start, as a signalled one
+        }
+#endif
         if (opt.cpuOnly) surf->PresentPixels(cpuPixels.data(), size_t(slot.width) * 4, slot.format, info);
         else surf->Present(slot, info);
         if (frame == 0 && busyMs) std::this_thread::sleep_for(std::chrono::milliseconds(busyMs));

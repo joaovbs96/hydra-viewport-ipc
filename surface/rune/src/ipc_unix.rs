@@ -1,6 +1,7 @@
 //! What the adapter needs from Linux and macOS: a Unix socket for each launch and the producer's process group.
 
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -86,6 +87,18 @@ impl PipeServer {
         self.stream.get().is_some_and(|mut s| s.read_exact(buf).is_ok())
     }
 
+    /// The connection, once there is one.
+    pub fn stream(&self) -> Option<&UnixStream> {
+        self.stream.get()
+    }
+
+    /// Whether the other end of the connection belongs to this process, of this process's user.
+    pub fn is_of(&self, pid: u32) -> bool {
+        // SAFETY: the call takes nothing.
+        let user = unsafe { libc::geteuid() };
+        self.stream.get().and_then(peer) == Some((pid, user))
+    }
+
     pub fn write_all(&self, data: &[u8]) -> bool {
         let _g = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         self.stream.get().is_some_and(|mut s| s.write_all(data).is_ok())
@@ -106,6 +119,29 @@ impl PipeServer {
     }
 }
 
+/// The process at the other end and its user.
+fn peer(s: &UnixStream) -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    let (level, name, mut data) =
+        (libc::SOL_SOCKET, libc::SO_PEERCRED, libc::ucred { pid: 0, uid: u32::MAX, gid: u32::MAX });
+    #[cfg(not(target_os = "linux"))]
+    let (level, name, mut data) = (libc::SOL_LOCAL, libc::LOCAL_PEERPID, 0i32);
+    let mut size = size_of_val(&data) as libc::socklen_t;
+    // SAFETY: `data` is writable for `size` bytes.
+    let r = unsafe { libc::getsockopt(s.as_raw_fd(), level, name, (&raw mut data).cast(), &mut size) };
+    if r != 0 {
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    return Some((data.pid as u32, data.uid));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let (mut user, mut group) = (u32::MAX, u32::MAX);
+        // SAFETY: both pointers are to writable numbers.
+        (unsafe { libc::getpeereid(s.as_raw_fd(), &mut user, &mut group) } == 0).then_some((data as u32, user))
+    }
+}
+
 impl Drop for PipeServer {
     fn drop(&mut self) {
         self.remove_path();
@@ -116,6 +152,15 @@ impl Drop for PipeServer {
 /// away it sees its connection close and shuts down by itself.
 pub fn own_group(cmd: &mut std::process::Command) {
     std::os::unix::process::CommandExt::process_group(cmd, 0);
+}
+
+/// The program with this name on the `PATH` of an environment.
+#[cfg(target_os = "macos")]
+pub fn on_path(name: &std::path::Path, env: &[(String, String)]) -> Option<PathBuf> {
+    // The last one counts, as for the child.
+    let (_, folders) = env.iter().rfind(|(k, _)| k == "PATH")?;
+    let runs = |p: &PathBuf| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    std::env::split_paths(folders).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(runs)
 }
 
 /// SIGTERM to the producer's process group, then SIGKILL if it is still there after 1.5 s.

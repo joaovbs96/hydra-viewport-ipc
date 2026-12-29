@@ -1,5 +1,6 @@
 // hydra_viewport_host: renders a USD stage with a Hydra renderer for a program with a window, the main process.
-// Frames: Hydra's colour texture goes to a D3D11 slot (interop bridge, or readback), to CPU rows on Linux and macOS.
+// Frames: Hydra's colour texture goes to a D3D11 slot (interop bridge, or readback), to a dma-buf on Linux, to an IOSurface
+// on macOS, and to CPU rows where nothing is shared.
 // Control: JSON on the surface's app channel (PROTOCOL.md). Pointer and keys: the camera manipulator.
 #ifdef _WIN32
 #include <windows.h>
@@ -14,7 +15,13 @@
 #include "image_io.h"
 #include "js_values.h"
 #include "ocio_check.h"
+#ifdef HOST_SHARES_PICTURES
+#include "picture_source.h"
+#endif
 #include "settings_prim.h"
+#ifdef __APPLE__
+#include "surface_bridge.h"
+#endif
 #include "viewport_bridge.h"
 
 #include <pxr/base/gf/camera.h>
@@ -66,7 +73,7 @@ static char const *const kHelp = R"(hydra_viewport_host draws a USD stage with a
   --usda <slot>=<file>      a layer above the scene, before the first frame; can be repeated
   --setting <name>=<value>  a render setting; can be repeated
   --headlight               start with a light at the camera
-  --no-interop              Windows: read every frame back, without a copy on the graphics card
+  --no-interop              Windows, macOS: read every frame back, without a copy on the graphics card
   --sync-timing             Windows: wait for the graphics card around each copy, to measure it
   --hvp-...                 options of the viewport surface, which its adapters add
   --list-renderers          print the id and the name of each renderer, and end
@@ -189,8 +196,23 @@ static bool Progress(VtDictionary const &stats, VtValue const &targetSamples, do
 struct App {
     Opts o;
     hvp::Options surface;
-    std::unique_ptr<hvp::Surface> surf;
+#ifdef __APPLE__
+    HostPictures pictures;  // outlives the surface
+    std::unique_ptr<SurfaceBridge> surfaceBridge;
+#endif
     std::unique_ptr<HydraHost> host;
+#ifdef HOST_SHARES_PICTURES
+    // The surface asks for its pictures while it is made: the context is there from then on.
+    PictureSource pictures{[this] {
+        try {
+            MakeContext();
+        } catch (std::exception const &) {
+            return false;  // thrown again by the host's own call
+        }
+        return host->HgiApi() == "OpenGL";
+    }};
+#endif
+    std::unique_ptr<hvp::Surface> surf;
 #ifdef _WIN32
     std::unique_ptr<ViewportBridge> bridge;
 #endif
@@ -216,6 +238,15 @@ struct App {
     // Measurements, reported by the stats op.
     uint64_t nRender = 0, nBridge = 0, nCpuFrames = 0;
     double sumExec = 0, sumBridge = 0, sumBlit = 0;
+
+    void MakeContext()
+    {
+        if (!host) {
+            host = std::make_unique<HydraHost>("viewport0");
+            host->straightAlpha = surface.alpha == hvp::Alpha::Straight;
+        }
+        host->MakeCurrent();
+    }
 
     // Plugin id as reported by discovery (the app picks it from the list).
     TfToken Resolve(std::string const &name) const
@@ -654,8 +685,10 @@ struct App {
         r["gpuWaitMsMean"] = JsValue(s.gpuWaitMsMean);
 #ifdef _WIN32
         r["interop"] = JsValue(bridge && bridge->InteropOk());
+#elif defined(__APPLE__)
+        r["interop"] = JsValue(surfaceBridge && surfaceBridge->Error().empty() && !s.cpuMode);
 #else
-        r["interop"] = JsValue(false);
+        r["interop"] = JsValue(!s.cpuMode);
 #endif
         r["gpuGl"] = JsValue(host->GlInfo());
         VtDictionary const rs = host->RenderStats();
@@ -731,18 +764,42 @@ struct App {
         }
         const auto tb = Clock::now();
         BridgeTiming bt;
+        hvp::PresentInfo info;
         bool ok = false, viaBridge = false;
 #ifdef _WIN32
         if (!direct && bridge && bridge->InteropOk()) {
             host->MakeCurrent();
             ok = viaBridge = bridge->CopyToSlot(tex, slot.texture, o.syncTiming, &bt);
         }
+#elif defined(__APPLE__)
+        IOSurfaceRef const picture = direct ? nullptr : pictures.Picture(slot);
+        if (picture && surfaceBridge) ok = viaBridge = surfaceBridge->Copy(tex, picture, &bt);
+#elif defined(HOST_SHARES_PICTURES)
+        if (!direct && !slot.pixels) {
+            UniqueFd fence;
+            std::string why;
+            if (!pictures.Copy(unsigned(tex->GetRawResource()), slot, &fence, &why)) {
+                surf->Cancel(slot);
+                surf->StopSharing(why);
+                return false;
+            }
+            info.fence = fence.Release();
+            bt.blitMs = Ms(Clock::now() - tb);
+            ok = viaBridge = true;
+        }
 #endif
+        auto upload = [&](std::vector<uint8_t> const &rows, int w, int h) {
+#ifdef __APPLE__
+            if (picture) return SurfaceBridge::Upload(rows.data(), (uint32_t)w, (uint32_t)h, picture);
+#endif
+            (void)h;
+            return surf->UploadCpu(slot, rows.data(), (size_t)w * 4, hvp::PixelFormat::Rgba8);
+        };
         std::vector<uint8_t> px;
         if (!ok) {
             int w = 0, h = 0;
             ok = ViewportBridge::ReadBack(host->GetHgi(), tex, &px, &w, &h) &&
-                 (direct ? w == tw && h == th : surf->UploadCpu(slot, px.data(), (size_t)w * 4, hvp::PixelFormat::Rgba8));
+                 (direct ? w == tw && h == th : upload(px, w, h));
             if (ok) ++nCpuFrames;
         }
         const double brMs = Ms(Clock::now() - tb);
@@ -775,7 +832,6 @@ struct App {
         // buf: the render buffer size; stats: the delegate's GetRenderStats(), JSON-representable entries, keys as is.
         meta["buf"] = JsValue(JsArray{JsValue(host->Width()), JsValue(host->Height())});
         meta["stats"] = JsValue(JsOfDictionary(stats));
-        hvp::PresentInfo info;
         info.frame = frame++;
         info.bottomUp = true;  // on every Hgi backend: Metal and Vulkan set their viewport so that rows follow GL
         info.metadata = JsWriteToString(Finite(JsValue(meta)));
@@ -845,7 +901,11 @@ struct App {
                     MarkChange("resize", us); stamp.active = false;
                     credit = std::max(credit, 1);
                     break;
-                case hvp::EventType::ModeChanged: credit = std::max(credit, 1); changed = true; break;
+                case hvp::EventType::ModeChanged:
+                    Log("frames %s%s%s", ev.cpuMode ? "through memory" : "on the graphics card", ev.reason.empty() ? "" : ": ", ev.reason.c_str());
+                    credit = std::max(credit, 1);
+                    changed = true;
+                    break;
                 case hvp::EventType::App: HandleApp(ev.app, us); break;
                 case hvp::EventType::Input: HandleInput(ev); break;
                 default: break;
@@ -898,8 +958,13 @@ struct App {
         hvp::ShutdownStep("let go of the shared picture", [&] {
 #ifdef _WIN32
             bridge.reset();  // deletes GL objects and the interop device: the context is current
+#elif defined(__APPLE__)
+            surfaceBridge.reset();
 #endif
             surf->ReleaseFrames();
+#ifdef HOST_SHARES_PICTURES
+            pictures.Close();
+#endif
         });
         if (host) {
             hvp::ShutdownStep("release the renderer", [&] { host->Close(); }, &hvp::ShutdownLimits::rendererMs);
@@ -934,6 +999,7 @@ int main(int argc, char **argv)
         }
         std::string err;
         if (!hvp::ParseCommandLine(argc, argv, &app.surface, &err)) throw std::runtime_error(err);
+        app.surface.alpha = app.surface.alphaAsked;  // see HydraHost::straightAlpha
         for (int i = 1; i < argc; ++i) {
             std::string a = argv[i];
             auto next = [&]() { if (i + 1 >= argc) throw std::runtime_error("missing value for " + a); return std::string(argv[++i]); };
@@ -955,16 +1021,24 @@ int main(int argc, char **argv)
         }
         if (o.renderer.empty()) throw std::runtime_error("--renderer <plugin id> is required (see --list-renderers)");
 
+#ifdef __APPLE__
+        app.surface.buffers = &app.pictures;
+#elif defined(HOST_SHARES_PICTURES)
+        if (!o.noInterop) app.surface.buffers = &app.pictures;
+#endif
         app.surf = hvp::Surface::Create(app.surface, &err);  // first: the main process waits for the hello
         if (!app.surf) { std::fprintf(stderr, "surface: %s\n", err.c_str()); hvp::EndProcess(hvp::kExitNoSurface); }
         Log("surface on %s, %ux%u", app.surf->AdapterName().c_str(), app.surf->Width(), app.surf->Height());
-        app.host = std::make_unique<HydraHost>("viewport0");
-        app.host->MakeCurrent();
+        app.MakeContext();
 #ifdef _WIN32
         if (!o.noInterop) app.bridge = std::make_unique<ViewportBridge>(app.surf->Device(), app.surf->Context());
         Log("gl %s | interop %s", app.host->GlInfo().c_str(), app.bridge && app.bridge->InteropOk() ? "yes" : "no (readback path)");
+#elif defined(__APPLE__)
+        if (!o.noInterop) app.surfaceBridge = std::make_unique<SurfaceBridge>(app.host->GetHgi());
+        Log("gl %s | frames %s | copy %s", app.host->GlInfo().c_str(), app.surf->CpuMode() ? "through memory" : "on the graphics card",
+            !app.surfaceBridge ? "with the processor" : app.surfaceBridge->Error().empty() ? "with Metal" : app.surfaceBridge->Error().c_str());
 #else
-        Log("gl %s | readback path", app.host->GlInfo().c_str());
+        Log("gl %s | %s", app.host->GlInfo().c_str(), app.surf->CpuMode() ? "readback path" : "shared pictures");
 #endif
         app.Setup();
         app.Run();

@@ -18,12 +18,25 @@ foreach(program test_producer library_test)
 endforeach()
 
 # The bytes of the messages and the command line, then the CPU frame transport and the shutdown against a stand-in for the
-# main process (CPU pattern, resize, stats, mode, quit, parent death, a shutdown that hangs). No test makes a graphics device.
+# main process (CPU pattern, resize, stats, mode, shared pictures, quit, parent death, a shutdown that hangs). No test makes a graphics device.
 enable_testing()
 add_test(NAME library_test COMMAND library_test)
+if(APPLE)
+    # The way of the IOSurfaces from one process to another, without the connection and without a graphics device.
+    add_executable(surface_port_test test/producer/surface_port_test.cpp)
+    target_include_directories(surface_port_test PRIVATE producer/src)
+    target_link_libraries(surface_port_test PRIVATE hydra_viewport_producer)
+    target_compile_options(surface_port_test PRIVATE -Wall -Wextra)
+    add_test(NAME surface_port_test COMMAND surface_port_test)
+    set_tests_properties(surface_port_test PROPERTIES TIMEOUT 60)
+endif()
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
-    foreach(part transport shutdown)
+    set(parts transport shutdown)
+    if(NOT WIN32)
+        list(APPEND parts sharing)
+    endif()
+    foreach(part ${parts})
         add_test(NAME test_producer_${part}
                  COMMAND Python3::Interpreter -I ${CMAKE_CURRENT_SOURCE_DIR}/test/stand_in_main.py $<TARGET_FILE:test_producer> --part ${part})
         set_tests_properties(test_producer_${part} PROPERTIES TIMEOUT 120)

@@ -358,8 +358,8 @@ private:
         }
         if (p->shared) {
             char j[1024];
-            std::snprintf(j, sizeof j, "{\"gen\":%u,\"w\":%u,\"h\":%u,\"format\":\"%s\",\"colorSpace\":\"%s\",\"handles\":[%s]}",
-                          p->gen, w, h, FormatName(opt_.format, false), ColorSpaceName(opt_.colorSpace), handles.c_str());
+            std::snprintf(j, sizeof j, "{\"gen\":%u,\"w\":%u,\"h\":%u,\"format\":\"%s\",\"colorSpace\":\"%s\",\"alpha\":\"%s\",\"handles\":[%s]}",
+                          p->gen, w, h, FormatName(opt_.format, false), ColorSpaceName(opt_.colorSpace), AlphaName(opt_.alpha), handles.c_str());
             SendJson(kPool, j);
         }
         return true;

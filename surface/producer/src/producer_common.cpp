@@ -48,6 +48,10 @@ bool ParseCommandLine(int argc, char** argv, Options* out, std::string* error)
             else if (v == "linear") out->colorSpace = ColorSpace::LinearSrgb;
             else if (v == "p3") out->colorSpace = ColorSpace::DisplayP3;
             else needs = "srgb, linear or p3";
+        } else if (a == "--hvp-alpha") {
+            if (v == "premultiplied") out->alphaAsked = Alpha::Premultiplied;
+            else if (v == "straight") out->alphaAsked = Alpha::Straight;
+            else needs = "premultiplied or straight";
         }
         if (needs) {
             if (error) *error = a + " needs " + needs + (v.empty() ? "" : ", not " + v);
@@ -100,6 +104,7 @@ const char* ColorSpaceName(ColorSpace c)
 {
     return c == ColorSpace::LinearSrgb ? "linear" : c == ColorSpace::DisplayP3 ? "p3" : "srgb";
 }
+const char* AlphaName(Alpha a) { return a == Alpha::Straight ? "straight" : "premultiplied"; }
 size_t BytesPerPixel(PixelFormat f) { return f == PixelFormat::Rgba16F ? 8 : 4; }
 
 void SwapRedAndBlue(const void* src, size_t srcPitch, uint8_t* dst, size_t dstPitch, uint32_t w, uint32_t h)
@@ -129,6 +134,27 @@ bool ParseWelcome(const std::vector<uint8_t>& body, Welcome* w, uint32_t* caps, 
     return true;
 }
 
+bool ParseImportTarget(const std::vector<uint8_t>& welcome, ImportTarget* target)
+{
+    size_t at = sizeof(Welcome) + 4;
+    const auto read = [&](void* to, size_t n) {
+        if (welcome.size() < at || welcome.size() - at < n) return false;
+        if (n) std::memcpy(to, welcome.data() + at, n);
+        at += n;
+        return true;
+    };
+    uint16_t n = 0;
+    const auto text = [&](std::string* to, uint32_t most) {
+        if (!read(&n, 2) || n > most) return false;
+        to->resize(n);
+        return read(to->data(), n);
+    };
+    if (!text(&target->path, kMaxPath) || !text(&target->node, kMaxNode) || !read(&n, 2) || n > kMaxFormats) return false;
+    target->formats.resize(n);
+    for (auto& [fourcc, modifier] : target->formats) if (!read(&fourcc, 4) || !read(&modifier, 8)) return false;
+    return true;
+}
+
 // ------------------------------------------------------------------- events
 bool SurfaceCommon::PollEvent(Event* out, uint32_t timeoutMs)
 {
@@ -147,13 +173,17 @@ bool SurfaceCommon::PollEvent(Event* out, uint32_t timeoutMs)
     }
     if (ev.type == EventType::Resize) {
         dpr_ = ev.dpr;
+        const bool cpu = cpuMode_;
         if (ev.width != w_ || ev.height != h_) SetSize(ev.width, ev.height);
+        if (cpuMode_ != cpu) SendMode();
     } else if (ev.type == EventType::ModeChanged) {
         if (!SupportsTextures()) ev.cpuMode = true;
         if (ev.cpuMode != cpuMode_) {
             cpuMode_ = ev.cpuMode;
+            if (!cpuMode_) cpuWhy_.clear();
             // The main process has no textures to show then: the frames keep going as CPU rows.
-            if (!SetSize(w_, h_) && !cpuMode_) cpuMode_ = ev.cpuMode = true;
+            if (!SetSize(w_, h_) && !cpuMode_) cpuMode_ = true;
+            ev.cpuMode = cpuMode_;
         }
         SendMode();
     }
@@ -204,9 +234,8 @@ std::string SurfaceCommon::FrameJson(const PresentInfo& info, const std::string&
 
 void SurfaceCommon::SendMode()
 {
-    char j[96];
-    std::snprintf(j, sizeof j, "{\"mode\":\"%s\",\"gen\":%u}", cpuMode_ ? "cpu" : "texture", gen_.load());
-    SendJson(kMode, j);
+    const std::string why = cpuMode_ && !cpuWhy_.empty() ? ",\"why\":\"" + JsonEscape(cpuWhy_) + "\"" : "";
+    SendJson(kMode, std::string("{\"mode\":\"") + (cpuMode_ ? "cpu" : "texture") + "\",\"gen\":" + std::to_string(gen_) + why + "}");
 }
 
 bool SurfaceCommon::SendFrame(uint16_t type, const std::string& json, const void* tail, size_t tailSize)
@@ -221,7 +250,7 @@ bool SurfaceCommon::SendFrame(uint16_t type, const std::string& json, const void
 
 bool SurfaceCommon::SendCpuFrame(const PresentInfo& info, PixelFormat f, uint32_t w, uint32_t h, const void* px, size_t pitch)
 {
-    const std::string json = FrameJson(info, std::string("\"fmt\":\"") + FormatName(f, true) + "\",", w, h);
+    const std::string json = FrameJson(info, std::string("\"fmt\":\"") + FormatName(f, true) + "\",\"alpha\":\"" + AlphaName(opt_.alpha) + "\",", w, h);
     const size_t tight = size_t(w) * BytesPerPixel(f);
     const uint32_t jl = uint32_t(json.size());
     Header head{uint32_t(4 + json.size() + tight * h), kCpuFrame, 0};
@@ -300,7 +329,13 @@ bool SurfaceCommon::HandleMessage()
         e.type = EventType::App; e.app = std::move(b); Push(std::move(e));
         break;
     case kSetMode:
-        if (!b.empty()) { e.type = EventType::ModeChanged; e.cpuMode = b[0] == 1; Push(std::move(e)); }
+        if (!b.empty()) {
+            e.type = EventType::ModeChanged;
+            e.cpuMode = b[0] == 1;
+            e.reason.assign(b.begin() + 1, b.begin() + 1 + std::min<size_t>(b.size() - 1, kMaxReason));
+            for (char& c : e.reason) if (static_cast<unsigned char>(c) < 0x20) c = ' ';
+            Push(std::move(e));
+        }
         break;
     case kStatsReq: {
         const Stats s = GetStats();  // counters are atomics; safe from the reader thread

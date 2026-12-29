@@ -25,7 +25,7 @@
   <g text-anchor="middle">
     <text x="417" y="104" font-weight="600">frames</text>
     <text x="417" y="138" font-size="12.5" fill="#57606A">Windows: shared Direct3D 11 textures</text>
-    <text x="417" y="155" font-size="12.5" fill="#57606A">Linux, macOS: pixels over a socket</text>
+    <text x="417" y="155" font-size="12.5" fill="#57606A">macOS: shared with Rune, else copied</text>
     <text x="417" y="214" font-weight="600">pointer, keys, size</text>
     <text x="417" y="306" font-weight="600">JSON messages</text>
     <text x="417" y="340" font-size="12.5" fill="#57606A">hydra-host/PROTOCOL.md</text>

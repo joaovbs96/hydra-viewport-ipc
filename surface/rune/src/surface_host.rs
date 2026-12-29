@@ -2,10 +2,22 @@
 //! work.
 
 mod connection;
+#[cfg(target_os = "linux")]
+mod dmabuf;
+#[cfg(all(test, target_os = "linux"))]
+mod dmabuf_tests;
 mod frames;
+#[cfg(unix)]
+mod handles;
 #[cfg(all(test, unix))]
 mod python_tests;
+#[cfg(unix)]
+mod shared;
+#[cfg(all(test, unix))]
+mod shared_tests;
 mod supervisor;
+#[cfg(target_os = "macos")]
+mod surfaces;
 #[cfg(test)]
 mod tests;
 #[cfg(unix)]
@@ -27,7 +39,7 @@ use crate::ipc::{Handle, PipeServer};
 use crate::output::Tail;
 use crate::proto;
 use crate::status::{NotShown, Problem, State, Status, Stop};
-use frames::picture_bytes;
+use frames::{multiply, picture_bytes};
 use rune::NativeSurface;
 use rune::native_surface::FrameTiming;
 use std::collections::VecDeque;
@@ -92,9 +104,20 @@ struct Conn {
     #[cfg_attr(not(windows), allow(dead_code))]
     epoch: u64,
     welcomed: AtomicBool,
+    /// The log has said that Rune draws its transparent parts too dark.
+    dark_edges: AtomicBool,
     since: Instant,
     /// The one of its `Child`: no new picture is taken from it any more.
     leaving: Arc<AtomicBool>,
+    /// The socket for the descriptors of its pictures, while they are shared by those.
+    #[cfg(unix)]
+    handles: Mutex<Option<handles::Handles>>,
+    /// The process that its hello names.
+    #[cfg(unix)]
+    producer: std::sync::atomic::AtomicU32,
+    /// It has said that its frames come as pixels, and has not been asked for that since.
+    #[cfg(unix)]
+    sends_cpu: AtomicBool,
 }
 
 /// A started producer.
@@ -160,7 +183,7 @@ struct St {
 }
 
 /// A CPU frame: the message body that carried it (taken over from the reader instead of copied), where its pixels
-/// start, its size, and whether the rows go bottom up and the bytes are in RGBA order.
+/// start, its size, and whether the rows go bottom up, the bytes are in RGBA order and the colours have straight alpha.
 struct CpuFrame {
     body: Vec<u8>,
     at: usize,
@@ -168,10 +191,14 @@ struct CpuFrame {
     h: u32,
     bottom_up: bool,
     rgba: bool,
+    straight: bool,
 }
 
 struct Shared {
     cfg: Config,
+    /// None when frames never come as shared pictures here.
+    #[cfg(unix)]
+    importer: Option<Box<dyn shared::Importer>>,
     surface: NativeSurface,
     sink: Box<dyn Fn(Event) + Send + Sync>,
     st: Mutex<St>,
@@ -202,9 +229,28 @@ impl SurfaceHost {
     ///
     /// When `Config::pool` or a limit of `Config::shutdown` is outside its range: no producer would start with it.
     pub fn new(cfg: Config, surface: NativeSurface, view: View, sink: impl Fn(Event) + Send + Sync + 'static) -> Self {
+        Self::with(
+            cfg,
+            surface,
+            view,
+            Box::new(sink),
+            #[cfg(unix)]
+            shared::importer(),
+        )
+    }
+
+    fn with(
+        cfg: Config,
+        surface: NativeSurface,
+        view: View,
+        sink: Box<dyn Fn(Event) + Send + Sync>,
+        #[cfg(unix)] importer: Option<Box<dyn shared::Importer>>,
+    ) -> Self {
         cfg.check();
-        // Shared textures are imported on Windows only: elsewhere the producer sends CPU frames.
-        let cpu = cfg.force_cpu || !cfg!(windows);
+        #[cfg(windows)]
+        let cpu = cfg.force_cpu;
+        #[cfg(unix)]
+        let cpu = cfg.force_cpu || importer.is_none();
         let st = St {
             cpu,
             reason: if cfg.force_cpu {
@@ -236,8 +282,10 @@ impl SurfaceHost {
         };
         let shared = Arc::new(Shared {
             cfg,
+            #[cfg(unix)]
+            importer,
             surface: surface.clone(),
-            sink: Box::new(sink),
+            sink,
             st: Mutex::new(st),
             conn: Mutex::new(None),
             child: Mutex::new(None),
@@ -350,13 +398,16 @@ impl SurfaceHost {
 
     /// The newest frame that came as pixels. For one in a shared texture there is no copy to give.
     pub fn snapshot(&self) -> Result<Rgba8, String> {
-        let (mut px, w, h, bottom_up, rgba) = {
+        let (mut px, w, h, bottom_up, rgba, straight) = {
             let st = lock(&self.0.st);
             let f = st.last_cpu.as_ref().ok_or("no frame has come as pixels yet")?;
             let bytes = picture_bytes(f.w, f.h).filter(|n| *n > 0).ok_or("the frame has no pixels")?;
-            (f.body[f.at..][..bytes].to_vec(), f.w, f.h, f.bottom_up, f.rgba)
+            (f.body[f.at..][..bytes].to_vec(), f.w, f.h, f.bottom_up, f.rgba, f.straight)
         };
-        // To RGBA, top row first.
+        // To RGBA, top row first, and as over black.
+        if straight {
+            multiply(&mut px);
+        }
         for p in px.chunks_exact_mut(4) {
             if !rgba {
                 p.swap(0, 2);

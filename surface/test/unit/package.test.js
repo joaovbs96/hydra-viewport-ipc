@@ -14,7 +14,7 @@ test('an app finds the parts of the installed package', (t) => {
   t.after(() => fs.rmSync(app, { recursive: true, force: true }));
   const { name, files } = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   const installed = path.join(app, 'node_modules', name), electron = path.join(app, 'node_modules/electron');
-  for (const file of ['package.json', ...files]) fs.cpSync(path.join(ROOT, file), path.join(installed, file));
+  for (const file of ['package.json', ...files.filter((name) => !name.includes('*'))]) fs.cpSync(path.join(ROOT, file), path.join(installed, file));
   fs.mkdirSync(electron);
   fs.writeFileSync(path.join(electron, 'index.js'), '');  // a stand-in
 

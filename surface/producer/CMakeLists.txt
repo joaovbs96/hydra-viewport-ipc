@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 project(hydra_viewport_producer CXX)
 
-# Viewport surface producer library, static. Windows: D3D11. Linux and macOS: no dependency.
+# Viewport surface producer library, static. Windows: D3D11. macOS: IOSurface. Linux: no dependency.
 if(WIN32)
     add_library(hydra_viewport_producer STATIC src/producer_common.cpp src/shutdown.cpp src/producer_win.cpp)
     target_compile_definitions(hydra_viewport_producer PRIVATE NOMINMAX)
@@ -10,6 +10,11 @@ else()
     find_package(Threads REQUIRED)
     add_library(hydra_viewport_producer STATIC src/producer_common.cpp src/shutdown.cpp src/producer_posix.cpp)
     target_link_libraries(hydra_viewport_producer PUBLIC Threads::Threads)
+    if(APPLE)
+        target_sources(hydra_viewport_producer PRIVATE src/iosurface.cpp src/surface_port.cpp)
+        target_compile_options(hydra_viewport_producer PRIVATE -Wno-four-char-constants)
+        target_link_libraries(hydra_viewport_producer PUBLIC "-framework IOSurface" "-framework CoreFoundation" bsm)
+    endif()
 endif()
 target_compile_features(hydra_viewport_producer PUBLIC cxx_std_20)
 target_include_directories(hydra_viewport_producer PUBLIC include PRIVATE src)

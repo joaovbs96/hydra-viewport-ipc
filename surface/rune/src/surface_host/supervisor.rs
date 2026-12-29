@@ -166,7 +166,11 @@ impl Shared {
             *failures = Failures::new(self.cfg.restarts);
         }
         self.set_state(State::Starting);
-        let mut child = match cmd.spawn() {
+        #[cfg(windows)]
+        let started = cmd.spawn();
+        #[cfg(unix)]
+        let started = self.spawn(&mut cmd);
+        let mut child = match started {
             Ok(c) => c,
             Err(e) => {
                 self.cfg.producers.leave();
@@ -216,8 +220,15 @@ impl Shared {
                 pipe,
                 epoch,
                 welcomed: AtomicBool::new(false),
+                dark_edges: Default::default(),
                 since: Instant::now(),
                 leaving: this.leaving.clone(),
+                #[cfg(unix)]
+                handles: Mutex::default(),
+                #[cfg(unix)]
+                producer: Default::default(),
+                #[cfg(unix)]
+                sends_cpu: Default::default(),
             });
             *lock(&self.conn) = Some(conn.clone());
             *lock(&this.link) = Some(conn.clone());
@@ -268,14 +279,21 @@ impl Shared {
         // A name alone is looked for on the `PATH`.
         let exe = &self.cfg.exe;
         let path = exe.parent().filter(|d| *d != Path::new("")).and_then(|_| std::path::absolute(exe).ok());
-        let mut cmd = Command::new(path.as_ref().unwrap_or(exe));
+        // The standard library forks for a name that it looks for on another `PATH`, and the producer of a fork cannot
+        // send its pictures here.
+        #[cfg(target_os = "macos")]
+        let found = self.cfg.env.as_ref().filter(|_| path.is_none()).and_then(|env| ipc::on_path(exe, env));
+        #[cfg(not(target_os = "macos"))]
+        let found = None;
+        let mut cmd = Command::new(path.as_ref().or(found.as_ref()).unwrap_or(exe));
         // The app's working folder may be anybody's, and Windows and Python load libraries and modules from it.
         if let Some(dir) = path.as_ref().and_then(|p| p.parent()) {
             cmd.current_dir(dir);
         }
         cmd.args(&self.cfg.args)
             .args(["--hvp-pipe", name, "--hvp-pool", &self.cfg.pool.to_string()])
-            .args(["--hvp-format", "bgra8", "--hvp-colorspace", "srgb"])
+            // Rune multiplies the colours with their alpha itself, and cannot be told that they are already.
+            .args(["--hvp-format", "bgra8", "--hvp-colorspace", "srgb", "--hvp-alpha", "straight"])
             .args(["--hvp-answer-limit", &ms(limits.answer)])
             .args(["--hvp-renderer-limit", &ms(limits.renderer)])
             .args(["--hvp-step-limit", &ms(limits.step)])
@@ -356,6 +374,11 @@ impl Shared {
     }
 
     fn on_producer_gone(&self) {
+        // Pictures that came without their message would stay as long as the host.
+        #[cfg(unix)]
+        if let Some(i) = &self.importer {
+            i.forget();
+        }
         let mut st = lock(&self.st);
         st.textures.let_go();
         st.unresponsive = false;
@@ -377,7 +400,7 @@ fn said(me: &Weak<Shared>, tag: &str, line: &str) {
 
 /// The name of the pipe or socket of one launch. The count sets it apart from the app's other launches, also from those
 /// at the same moment, and the random number from what an ended process with the same id left behind.
-fn launch_name() -> String {
+pub fn launch_name() -> String {
     static LAUNCHES: AtomicU64 = AtomicU64::new(0);
     ipc::pipe_name(std::process::id(), LAUNCHES.fetch_add(1, Ordering::Relaxed), random())
 }
@@ -394,6 +417,15 @@ mod tests {
     #[test]
     fn each_launch_gets_a_name_of_its_own() {
         assert_ne!(random(), random());
+    }
+
+    #[test]
+    fn a_producer_is_asked_for_the_alpha_that_rune_takes() {
+        let h = crate::testing::start(crate::Config::new("no-such-producer"), |_| {});
+        let cmd = h.0.command("socket");
+        h.stop();
+        let args: Vec<_> = cmd.get_args().collect();
+        assert!(args.windows(2).any(|a| a == ["--hvp-alpha", "straight"]), "{args:?}");
     }
 
     #[test]

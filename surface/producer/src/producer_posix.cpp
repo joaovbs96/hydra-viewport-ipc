@@ -1,5 +1,5 @@
-// Viewport surface producer library, Linux and macOS: a Unix domain socket to the main process and pool slots in CPU
-// memory, sent as CPU frames. See protocol.h for the wire format.
+// Viewport surface producer library, Linux and macOS: a Unix domain socket to the main process, and pool slots that are
+// pictures of a BufferSource or lie in CPU memory and go as CPU frames. See protocol.h for the wire format.
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -29,6 +30,9 @@
 
 #include "pools.h"
 #include "producer_common.h"
+#ifdef __APPLE__
+#include "surface_port.h"
+#endif
 
 namespace hvp {
 
@@ -54,7 +58,8 @@ uint64_t TickMs()
 class Socket final : public Channel {
 public:
     ~Socket() override { if (fd_ >= 0) close(fd_); }
-    bool Open(const std::string& path, uint32_t timeoutMs)
+    // Without `wait` the call fails when the server is not there or cannot take it at once, and later no send waits.
+    bool Open(const std::string& path, uint32_t timeoutMs, bool wait = true)
     {
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
@@ -74,10 +79,11 @@ public:
             const int one = 1;
             setsockopt(fd_, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
+            if (!wait) fcntl(fd_, F_SETFL, O_NONBLOCK);
             if (connect(fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) == 0) return true;
             close(fd_);
             fd_ = -1;
-            if (TickMs() > end) return false;
+            if (!wait || TickMs() > end) return false;
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
     }
@@ -94,16 +100,49 @@ public:
         }
         return true;
     }
+    // Whether the other end belongs to this process, of this process's user.
+    bool IsOf(pid_t pid) const
+    {
+#if defined(__linux__)
+        ucred peer{};
+        socklen_t size = sizeof peer;
+        return getsockopt(fd_, SOL_SOCKET, SO_PEERCRED, &peer, &size) == 0 && peer.pid == pid && peer.uid == geteuid();
+#elif defined(__APPLE__)
+        pid_t peer = 0;
+        uid_t user = 0;
+        gid_t group = 0;
+        socklen_t size = sizeof peer;
+        return getsockopt(fd_, SOL_LOCAL, LOCAL_PEERPID, &peer, &size) == 0 && getpeereid(fd_, &user, &group) == 0 && peer == pid && user == geteuid();
+#else
+        (void)pid;
+        return false;
+#endif
+    }
+    bool SendHandles(HandleHeader head, const std::vector<int>& descriptors)
+    {
+        if (descriptors.empty() || descriptors.size() > kMaxSlots) return false;
+        const size_t size = descriptors.size() * sizeof(int);
+        alignas(cmsghdr) char control[CMSG_SPACE(kMaxSlots * sizeof(int))] = {};
+        iovec whole{&head, sizeof head};
+        msghdr m{};
+        m.msg_iov = &whole;
+        m.msg_iovlen = 1;
+        m.msg_control = control;
+        m.msg_controllen = CMSG_SPACE(size);
+        cmsghdr* c = CMSG_FIRSTHDR(&m);
+        c->cmsg_level = SOL_SOCKET;
+        c->cmsg_type = SCM_RIGHTS;
+        c->cmsg_len = CMSG_LEN(size);
+        std::memcpy(CMSG_DATA(c), descriptors.data(), size);
+        ssize_t put;
+        do put = sendmsg(fd_, &m, kSendFlags); while (put < 0 && errno == EINTR);
+        return put == ssize_t(sizeof head);
+    }
     bool WriteAll(const void* src, size_t n) override
     {
-#ifdef MSG_NOSIGNAL
-        const int flags = MSG_NOSIGNAL;
-#else
-        const int flags = 0;
-#endif
         auto* p = static_cast<const uint8_t*>(src);
         while (n) {
-            const ssize_t put = send(fd_, p, std::min<size_t>(n, 1u << 20), flags);
+            const ssize_t put = send(fd_, p, std::min<size_t>(n, 1u << 20), kSendFlags);
             if (put < 0 && errno == EINTR) continue;
             if (put <= 0) return false;
             p += put; n -= size_t(put);
@@ -111,7 +150,21 @@ public:
         return true;
     }
 private:
+#ifdef MSG_NOSIGNAL
+    static constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+    static constexpr int kSendFlags = 0;
+#endif
     int fd_ = -1;
+};
+
+// Closes its descriptor, if it has one, at the end.
+struct Descriptor {
+    explicit Descriptor(int f) : fd(f) {}
+    ~Descriptor() { if (fd >= 0) close(fd); }
+    Descriptor(const Descriptor&) = delete;
+    Descriptor& operator=(const Descriptor&) = delete;
+    const int fd;
 };
 
 struct SlotRes {
@@ -120,6 +173,7 @@ struct SlotRes {
 };
 struct Pool {
     uint32_t gen = 0, w = 0, h = 0;
+    bool shared = false;  // its slots are pictures of the BufferSource
     PixelFormat fmt = PixelFormat::Bgra8;
     std::vector<SlotRes> slots;
     uint64_t retiredAt = 0;
@@ -146,12 +200,19 @@ public:
         // Whoever reads this process's output may be gone before its shutdown writes the last lines.
         struct sigaction now{};
         if (sigaction(SIGPIPE, nullptr, &now) == 0 && now.sa_handler == SIG_DFL) signal(SIGPIPE, SIG_IGN);
+#ifdef __APPLE__
+        HasSurfacePort();  // takes the port, also when no picture will go there: this process's children must not have it
+#endif
         if (!socket_.Open(opt_.pipeName, opt_.connectTimeoutMs)) { *err = "cannot connect to socket " + opt_.pipeName; return false; }
-        adapterName_ = "CPU";
-        char hello[512];
-        std::snprintf(hello, sizeof hello,
-                      "{\"v\":%u,\"vmax\":%u,\"pid\":%ld,\"adapter\":\"%s\",\"luid\":\"0\",\"vendor\":0,\"device\":0,\"caps\":[\"cpu\"],\"capsMask\":%u,\"format\":\"%s\"}",
-                      kMinProtocolVersion, kProtocolVersion, long(getpid()), JsonEscape(adapterName_).c_str(), unsigned(kCapCpu), FormatName(opt_.format, false));
+        if (opt_.buffers) adapterName_ = opt_.buffers->AdapterName();
+        if (adapterName_.empty()) adapterName_ = "CPU";
+        const uint32_t shared = SharedCap(), offered = kCapCpu | shared;
+        const std::string node = shared ? opt_.buffers->RenderNode() : "";
+        // The names can have any length.
+        const std::string hello = "{\"v\":" + std::to_string(kMinProtocolVersion) + ",\"vmax\":" + std::to_string(kProtocolVersion) +
+            ",\"pid\":" + std::to_string(getpid()) + ",\"adapter\":\"" + JsonEscape(adapterName_) + "\",\"luid\":\"0\",\"vendor\":0,\"device\":0,\"node\":\"" +
+            JsonEscape(node.substr(0, kMaxNode)) + "\",\"caps\":[" + (shared == kCapDmabuf ? "\"dmabuf\"," : shared == kCapIOSurface ? "\"iosurface\"," : "") +
+            "\"cpu\"],\"capsMask\":" + std::to_string(offered) + ",\"format\":\"" + FormatName(opt_.format, false) + "\"}";
         if (!SendJson(kHello, hello)) { *err = "hello failed"; return false; }
         Header h;
         std::vector<uint8_t> body;
@@ -159,12 +220,13 @@ public:
         Welcome w;
         uint32_t caps = 0;
         if (!ParseWelcome(body, &w, &caps, err)) return false;
-        if (!(caps & kCapCpu)) { *err = "main accepts no CPU frames, the only frame path here"; return false; }
+        // Also beside a shared path, which can fail at any time.
+        if (!(caps & kCapCpu)) { *err = "main accepts no CPU frames, which it has to here"; return false; }
         SetWindow(w);
-        // No shared textures here: every frame goes as CPU rows, whatever mode main starts in.
-        cpuMode_ = true;
+        shares_ = (caps & shared) != 0 && (shared == kCapIOSurface || (TakesOurs(body, node) && OpenHandles(w.mainPid)));
+        cpuMode_ = w.mode == 1 || !shares_;
         if (!SetSize(std::max(1u, w.width), std::max(1u, w.height))) { *err = "pool creation failed"; return false; }
-        if (w.mode != 1) SendMode();
+        if (cpuMode_ && w.mode != 1) SendMode();
         if (!OpenStopPipe()) { *err = "cannot create the stop pipe"; return false; }
         // SIGTERM is a quit request; a second one ends the process as usual, and so does one after Shutdown.
         g_termFd = stopPipe_[1];
@@ -184,6 +246,7 @@ public:
         if (!cur_) return false;
         SlotRes* s = FindFreeSlot(*cur_, nextSlot_, out);
         if (!s) { misses_++; return false; }
+        if (cur_->shared) { s->free = false; return true; }
         out->rowPitch = size_t(out->width) * BytesPerPixel(out->format);
         // At the first use: PresentPixels takes no slot.
         try { s->pixels.resize(out->rowPitch * out->height); } catch (std::bad_alloc const&) { return false; }
@@ -208,32 +271,156 @@ public:
 
     bool Present(const Slot& s, const PresentInfo& info) override
     {
-        const bool ok = SendCpuFrame(info, s.format, s.width, s.height, s.pixels, s.rowPitch);
-        SetFree(s.gen, s.index);
-        return ok;
+        const Descriptor fence(info.fence);
+        if (s.pixels) {
+            const bool ok = SendCpuFrame(info, s.format, s.width, s.height, s.pixels, s.rowPitch);
+            SetFree(s.gen, s.index);
+            return ok;
+        }
+        std::string slot = "\"gen\":" + std::to_string(s.gen) + ",\"slot\":" + std::to_string(s.index) + ",";
+        if (fence.fd >= 0) {
+            slot += "\"fence\":true,";
+            if (!handles_.SendHandles({kFenceHandle, s.gen, info.frame}, {fence.fd})) {
+                SetFree(s.gen, s.index);
+                StopSharing("a fence could not be sent");
+                return false;
+            }
+        }
+        if (!SendJson(kFrame, FrameJson(info, slot, s.width, s.height))) { SetFree(s.gen, s.index); return false; }
+        presented_++;
+        return true;
     }
 
     bool PresentPixels(const void* pixels, size_t rowPitch, PixelFormat src, const PresentInfo& info) override
     {
+        const Descriptor fence(info.fence);
         return SendCpuFrame(info, src, w_, h_, pixels, rowPitch);
     }
 
     bool WaitGpuIdle() override { return true; }  // no GPU work here
 
+    // CPU frames from the next event on; the app then draws the picture again.
+    void StopSharing(const std::string& why) override
+    {
+        cpuWhy_ = why;
+        Event e;
+        e.type = EventType::ModeChanged;
+        e.cpuMode = true;
+        e.reason = why;
+        Push(std::move(e));
+    }
+
     void ReleaseFrames() override
     {
-        std::lock_guard<std::mutex> lk(m_);
-        cur_.reset();
-        retired_.clear();
+        std::vector<std::shared_ptr<Pool>> pools;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            pools.swap(retired_);
+            if (cur_) pools.push_back(std::move(cur_));
+            cur_.reset();
+        }
+        Drop(pools);
     }
 
 private:
+    // The shared path that this process offers, or 0.
+    uint32_t SharedCap()
+    {
+        const char* frames = std::getenv("HVP_FRAMES");
+        if (!opt_.buffers || opt_.cpuOnly || (frames && !std::strcmp(frames, "cpu"))) return 0;
+        if (opt_.buffers->BufferKind() == BufferSource::Kind::Dmabuf) return kCapDmabuf;
+#ifdef __APPLE__
+        if (HasSurfacePort()) return kCapIOSurface;
+        cpuWhy_ = "the app gave no port for the pictures";
+#endif
+        return 0;
+    }
+
+    // Whether the main process can import from this graphics card. Notes its formats.
+    bool TakesOurs(const std::vector<uint8_t>& welcome, const std::string& node)
+    {
+        ImportTarget target;
+        if (!ParseImportTarget(welcome, &target)) cpuWhy_ = "the welcome's import formats are malformed";
+        else if (!node.empty() && !target.node.empty() && node != target.node)
+            cpuWhy_ = "the app draws on another graphics card, " + target.node + " and not " + node;
+        else if (target.formats.empty()) cpuWhy_ = "the app imports no format";
+        else if (target.path.empty()) cpuWhy_ = "the app has no socket for the pictures";
+        for (const auto& [fourcc, modifier] : target.formats) formats_.push_back({fourcc, modifier});
+        handlesPath_ = target.path;
+        return cpuWhy_.empty();
+    }
+
+    // Connects to the main process's socket for descriptors.
+    bool OpenHandles(uint32_t mainPid)
+    {
+        if (handlesPath_.size() >= sizeof sockaddr_un{}.sun_path) cpuWhy_ = "the path of the app's socket for the pictures is too long";
+        else if (!handles_.Open(handlesPath_, 0, false)) cpuWhy_ = "cannot connect to the app's socket for the pictures";
+        else if (!handles_.IsOf(pid_t(mainPid))) cpuWhy_ = "the socket for the pictures is another process's";
+        return cpuWhy_.empty();
+    }
+
+    void Drop(const std::vector<std::shared_ptr<Pool>>& pools)
+    {
+        for (const auto& p : pools) if (p->shared) opt_.buffers->Drop(p->gen);
+    }
+
+    // Has the pictures of the pool made and sends them. False: `why` is set, and nothing is left of them.
+    bool Share(const Pool& p, std::string* why)
+    {
+        SharedPictures made;
+        if (!opt_.buffers->Make(p.gen, p.w, p.h, p.fmt, uint32_t(p.slots.size()), formats_, &made, why)) {
+            if (why->empty()) *why = "no picture can be shared";
+            return false;
+        }
+        const bool dmabuf = opt_.buffers->BufferKind() == BufferSource::Kind::Dmabuf;
+        const bool known = !dmabuf || std::any_of(formats_.begin(), formats_.end(), [&](const ImportFormat& f) { return f.fourcc == made.fourcc && f.modifier == made.modifier; });
+        std::string list;
+        std::vector<int> descriptors;
+        for (const SharedBuffer& b : made.buffers) {
+            list += std::string(list.empty() ? "" : ",") + "{\"stride\":" + std::to_string(b.stride) + ",\"offset\":" + std::to_string(b.offset) + "}";
+            if (b.fd >= 0) descriptors.push_back(b.fd);
+        }
+        char head[256];
+        std::snprintf(head, sizeof head, "{\"gen\":%u,\"w\":%u,\"h\":%u,\"format\":\"%s\",\"colorSpace\":\"%s\",\"alpha\":\"%s\",\"fourcc\":%u,\"modifier\":\"%llx\",\"buffers\":[",
+                      p.gen, p.w, p.h, FormatName(p.fmt, false), ColorSpaceName(opt_.colorSpace), AlphaName(opt_.alpha), made.fourcc, static_cast<unsigned long long>(made.modifier));
+        if (!known) *why = "the app does not import the format of the pictures";
+        else if (made.buffers.size() != p.slots.size() || (dmabuf && descriptors.size() != p.slots.size())) *why = "the renderer made too few pictures";
+        else if (!(dmabuf ? handles_.SendHandles({kPoolHandles, p.gen, descriptors.size()}, descriptors) : SendIOSurfaces(p.gen, made)) ||
+                 !SendJson(kPool, head + list + "]}"))
+            *why = "the pictures could not be sent";
+        else return true;
+        opt_.buffers->Drop(p.gen);
+        return false;
+    }
+
+    static bool SendIOSurfaces([[maybe_unused]] uint32_t gen, [[maybe_unused]] const SharedPictures& made)
+    {
+#ifdef __APPLE__
+        std::vector<IOSurfaceRef> surfaces;
+        for (const SharedBuffer& b : made.buffers) {
+            if (!b.surface) return false;
+            surfaces.push_back(static_cast<IOSurfaceRef>(b.surface));
+        }
+        return SendSurfaces(gen, surfaces);
+#else
+        return false;
+#endif
+    }
+
     bool BuildPool(uint32_t w, uint32_t h) override
     {
         auto p = std::make_shared<Pool>();
         p->gen = gen_ + 1;
         p->w = w; p->h = h; p->fmt = opt_.format;
-        p->slots.resize(opt_.poolSize);
+        if (!cpuMode_) {
+            // The main process shows one and has the next, while the third is drawn.
+            p->slots.resize(std::min(opt_.poolSize, 3u));
+            std::string why;
+            p->shared = Share(*p, &why);
+            cpuMode_ = !p->shared;
+            cpuWhy_ = why;
+        }
+        if (!p->shared) p->slots.resize(opt_.poolSize);
         std::lock_guard<std::mutex> lk(m_);
         if (cur_) { cur_->retiredAt = TickMs(); retired_.push_back(cur_); }
         cur_ = p;
@@ -245,8 +432,12 @@ private:
 
     void SweepRetired() override
     {
-        std::lock_guard<std::mutex> lk(m_);
-        TakeOldPools(retired_, TickMs());
+        std::vector<std::shared_ptr<Pool>> old;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            old = TakeOldPools(retired_, TickMs());
+        }
+        Drop(old);
     }
 
     void SetFree(uint32_t gen, int slot) override
@@ -255,7 +446,7 @@ private:
         FreeSlot(cur_, retired_, gen, slot);
     }
 
-    bool SupportsTextures() const override { return false; }
+    bool SupportsTextures() const override { return shares_; }
 
     bool OpenStopPipe()
     {
@@ -324,11 +515,16 @@ private:
         if (reader_.joinable()) reader_.join();
         if (watcher_.joinable()) watcher_.join();
         for (int& fd : stopPipe_) if (fd >= 0) { close(fd); fd = -1; }
+        ReleaseFrames();
     }
 
     Socket socket_;
+    Socket handles_;            // the second one, for descriptors: nothing waits on it
+    std::string handlesPath_;
     std::thread reader_, watcher_;
     int stopPipe_[2] = {-1, -1};
+    bool shares_ = false;                // both sides have the same shared path
+    std::vector<ImportFormat> formats_;  // that the main process can import
     std::shared_ptr<Pool> cur_;
     std::vector<std::shared_ptr<Pool>> retired_;
 };

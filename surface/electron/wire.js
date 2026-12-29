@@ -1,8 +1,12 @@
 'use strict';
-// The messages on the connection to the producer, version 1 of the protocol. ../producer/src/protocol.h describes them.
+// The messages on the connection to the producer, versions 1 and 2 of the protocol. ../producer/src/protocol.h describes them.
 
-const VERSION = 1;
-const CAP_TEXTURE = 1;  // in the hello's capsMask: the producer can share textures
+const MIN_VERSION = 1, MAX_VERSION = 2;
+// The ways of a frame, in the hello's capsMask and at the end of a welcome of version 2: Direct3D 11 textures, rows, IOSurfaces,
+// dma-bufs.
+const CAP_TEXTURE = 1, CAP_CPU = 2, CAP_IOSURFACE = 4, CAP_DMABUF = 8;
+const MAX_PATH = 107, MAX_NODE = 255, MAX_FORMATS = 1024;  // of the end of a welcome with CAP_DMABUF
+const MAX_REASON = 200;  // bytes
 const MAX_MESSAGE = 256 * 1024 * 1024;  // bytes: a longer one means that the stream is out of step
 
 // The types that a producer sends.
@@ -15,16 +19,37 @@ function message(type, payload = Buffer.alloc(0)) {
   return Buffer.concat([header, payload]);
 }
 
-function welcome(view, cpu) {
-  const b = Buffer.alloc(22);
-  b.writeUInt32LE(VERSION, 0);
+// caps: the ways that this side takes, which version 1 cannot say. target: with CAP_DMABUF what it can import, { path, node,
+// formats: [{ fourcc, modifier }] }.
+function welcome(view, cpu, version = 1, caps = 0, target = null) {
+  const b = Buffer.alloc(version > 1 ? 26 : 22);
+  b.writeUInt32LE(version, 0);
   b.writeUInt32LE(process.pid, 4);
   b.writeUInt32LE(view.width, 8);
   b.writeUInt32LE(view.height, 12);
   b.writeFloatLE(view.dpr, 16);
   b.writeUInt8(cpu ? 1 : 0, 20);
   b.writeUInt8(view.visible ? 1 : 0, 21);
-  return message(101, b);
+  if (version > 1) b.writeUInt32LE(caps, 22);
+  return message(101, version > 1 && caps & CAP_DMABUF ? Buffer.concat([b, importTarget(target)]) : b);
+}
+
+function importTarget({ path, node, formats }) {
+  const text = (value, most) => {
+    const bytes = Buffer.from(value);
+    const length = Buffer.alloc(2);
+    if (bytes.length > most) return length;  // one that is too long is as good as none
+    length.writeUInt16LE(bytes.length);
+    return Buffer.concat([length, bytes]);
+  };
+  const list = formats.slice(0, MAX_FORMATS);
+  const b = Buffer.alloc(2 + 12 * list.length);
+  b.writeUInt16LE(list.length, 0);
+  list.forEach(({ fourcc, modifier }, i) => {
+    b.writeUInt32LE(fourcc, 2 + 12 * i);
+    b.writeBigUInt64LE(modifier, 6 + 12 * i);
+  });
+  return Buffer.concat([text(path, MAX_PATH), text(node, MAX_NODE), b]);
 }
 
 function release(gen, slot) {
@@ -57,7 +82,12 @@ function resize(view) {
 const visibility = (visible) => message(105, Buffer.from([visible ? 1 : 0]));
 const ready = () => message(106);
 const app = (bytes) => message(107, bytes);
-const setMode = (cpu) => message(108, Buffer.from([cpu ? 1 : 0]));
+// reason: a text for the producer's log.
+function setMode(cpu, reason = '') {
+  const b = Buffer.alloc(1 + MAX_REASON);
+  b.writeUInt8(cpu ? 1 : 0, 0);
+  return message(108, b.subarray(0, 1 + b.write(reason, 1)));  // cut between two characters
+}
 const quit = () => message(109);
 
 // A message of the producer: its JSON and the bytes after it, the rows of a CPU frame.
@@ -97,7 +127,7 @@ class Reader {
 }
 
 module.exports = {
-  VERSION, CAP_TEXTURE, MAX_MESSAGE, FROM_PRODUCER,
+  MIN_VERSION, MAX_VERSION, CAP_TEXTURE, CAP_CPU, CAP_IOSURFACE, CAP_DMABUF, MAX_MESSAGE, FROM_PRODUCER,
   welcome, release, input, resize, visibility, ready, app, setMode, quit,
   parse, Reader,
 };

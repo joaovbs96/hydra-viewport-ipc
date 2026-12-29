@@ -44,6 +44,9 @@ jobs:
         run: ctest --test-dir surface/build --output-on-failure --no-tests=error
       - name: Test the Electron adapter
         run: node --test "surface/test/unit/*.test.js"
+      - name: Test the shared pictures of the Electron adapter
+        if: runner.os != 'Windows'
+        run: surface/electron/native/build.sh --test && node --test surface/test/unit/share.test.js surface/test/unit/dmabuf.test.js
       - name: Install Rust
         run: rustup toolchain install ${{ env.RUSTUP_TOOLCHAIN }} --profile minimal --component rustfmt --no-self-update
       - name: Check the format of the Rune adapter

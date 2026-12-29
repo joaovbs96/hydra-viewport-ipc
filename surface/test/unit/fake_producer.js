@@ -2,6 +2,7 @@
 // Stand-in for a producer: prints its folder, draws nothing. Its argument: crash (at once), silent (never connects), late (300 ms),
 // no-frame, frames, frames-crash, slow-end (works 300 ms, then writes $FAKE_END_FILE), deaf (does not end), cut (loses its
 // connection and does not end), old-protocol, or scripted (sends what the app's messages say: JSON with type, json, rows in hex).
+// $FAKE_HELLO: JSON with other values for its hello.
 const fs = require('node:fs');
 const net = require('node:net');
 const { Reader } = require('../../electron/wire.js');
@@ -29,7 +30,8 @@ function end(code) {
 function connect() {
   const socket = net.connect(pipe, () => {
     const v = mode === 'old-protocol' ? 0 : 1;
-    socket.write(message(HELLO, { v, adapter: 'fake', vendor: 1, device: 2, capsMask: 3, pid: process.pid }));
+    const more = JSON.parse(process.env.FAKE_HELLO || '{}');
+    socket.write(message(HELLO, { v, adapter: 'fake', vendor: 1, device: 2, capsMask: 3, pid: process.pid, ...more }));
     if (/^(frames|slow-end|deaf)/.test(mode)) {
       setTimeout(() => socket.write(message(CPU_FRAME, { seq: 1, w: 1, h: 1, fmt: 'bgra8' }, Buffer.alloc(4))), 20);
     }

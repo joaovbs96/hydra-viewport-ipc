@@ -35,7 +35,7 @@ ctest --test-dir hydra-host/build --output-on-failure
 hydra-host/build/hydra_viewport_host --list-renderers
 ```
 
-`ctest` runs the unit tests. One of them draws into textures and is skipped without a graphics driver; the others draw nothing. `--list-renderers` prints the renderers that the host finds and shows that all libraries load; `--help` prints all options. OpenUSD's Storm is always there. For another render delegate, `PXR_PLUGINPATH_NAME` has to name the folder of its `plugInfo.json`, as for usdview.
+`ctest` runs the unit tests. Those with the label `gpu` draw into textures and are skipped without a graphics driver; the others draw nothing. `--list-renderers` prints the renderers that the host finds and shows that all libraries load; `--help` prints all options. OpenUSD's Storm is always there. For another render delegate, `PXR_PLUGINPATH_NAME` has to name the folder of its `plugInfo.json`, as for usdview.
 
 On Windows, the folders with the DLLs of OpenUSD and the other libraries must be in `PATH`. An install of PrismRT sets all of this up:
 
@@ -45,9 +45,9 @@ On Windows, the folders with the DLLs of OpenUSD and the other libraries must be
 
 PrismRT releases its graphics device in the background, and the end of the host could cut that off. So the host sets PrismRT's variable `PRISM_GPU_BACKGROUND_TEARDOWN` to 0, unless it is set already: the release then waits for the device. No other renderer reads it.
 
-To see the host at work, give it to one of the [examples](../README.md#try-it). `test/settings_test.py <hydra_viewport_host>` checks the host with PrismRT, and needs a graphics card: PrismRT's render settings, the free camera, the selection and saved pictures.
+To see the host at work, give it to one of the [examples](../README.md#try-it). `test/settings_test.py <hydra_viewport_host>` checks the host with PrismRT, and needs a graphics card: PrismRT's render settings, the free camera, the selection and saved pictures. `test/electron_test.js` compares the frames on the graphics card with rows of pixels in Electron; the file says how to run it.
 
-On Windows and Linux the host needs a driver with OpenGL 4.5 (compatibility profile), also when the renderer uses the CPU. On Linux it uses EGL and needs no display server; on a computer without a graphics card, Mesa's software driver is enough. On macOS the host uses Metal.
+On Windows and Linux the host needs a driver with OpenGL 4.5 (compatibility profile), also when the renderer uses the CPU. On Linux it uses EGL and needs no display server; on a computer without a graphics card, Mesa's software driver is enough. To share its frames as dma-bufs, the host also needs a Vulkan 1.1 driver of the same graphics card with the extensions for dma-bufs, and the headers of Vulkan and OpenGL (`GL/glcorearb.h`) when it is built. Without one of these it sends CPU frames. On macOS the host uses Metal.
 
 On Linux, `cmake --install hydra-host/build --prefix <PrismRT package>` puts the program into the `bin` folder of a PrismRT package that was built with the same libraries. It then uses those of the package.
 
@@ -56,6 +56,7 @@ On Linux, `cmake --install hydra-host/build --prefix <PrismRT package>` puts the
 - `src/hydra_viewport_host.cpp`: the program, with its options, messages and frame loop. `src/js_values.h` and `src/settings_prim.h` read the values in both.
 - `src/hydra_host.*`: the stage, the renderer and Hydra's scene indices between them, in the order of OpenUSD's `UsdImagingGLEngine`. `src/render_control.*` drives the renderer.
 - `src/viewport_bridge.*`, `src/viewport_readback.cpp`, `src/texture_bytes.h`: the way of a picture from Hydra into a frame.
+- `src/surface_bridge.*`: the same for macOS, into an IOSurface, with Metal.
 - `src/image_io.*`: pictures saved into files.
 - `src/selection_outline.*`: the outline of the selected prims, the same for every renderer.
 - `src/fullscreen_pass.*`: a shader over a whole picture, for the outline and for how AOVs and colours are shown.

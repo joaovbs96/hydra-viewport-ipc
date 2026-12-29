@@ -200,6 +200,7 @@ void HydraHost::Teardown()
     _outline.reset();
     _alphaPass.reset();
     if (_alphaTex) _hgi->DestroyTexture(&_alphaTex);
+    if (_straightTex) _hgi->DestroyTexture(&_straightTex);
     _aovPass.reset();
     if (_aovTex) _hgi->DestroyTexture(&_aovTex);
     if (_rc) _rc->Stop(true);
@@ -378,20 +379,17 @@ struct AlphaConstants {
 };
 }  // namespace
 
-// Ping-pong like an Hdx task: reads the context `color`, writes the host's texture and hands it on as `color`.
-void HydraHost::AlphaPass(bool premultiply)
+void HydraHost::DrawAlpha(HgiTextureHandle const &src, HgiTextureHandle &target, bool premultiply)
 {
-    HgiTextureHandle const src = RawColorTexture();
-    if (!src) return;
     HgiTextureDesc const &sd = src->GetDescriptor();
-    if (!_alphaTex || _alphaTex->GetDescriptor().dimensions != sd.dimensions || _alphaTex->GetDescriptor().format != sd.format) {
-        if (_alphaTex) _hgi->DestroyTexture(&_alphaTex);
+    if (!target || target->GetDescriptor().dimensions != sd.dimensions || target->GetDescriptor().format != sd.format) {
+        if (target) _hgi->DestroyTexture(&target);
         HgiTextureDesc d;
         d.debugName = "HydraHost alpha-aware display";
         d.format = sd.format;
         d.dimensions = sd.dimensions;
         d.usage = HgiTextureUsageBitsColorTarget | HgiTextureUsageBitsShaderRead;
-        _alphaTex = _hgi->CreateTexture(d);
+        target = _hgi->CreateTexture(d);
     }
     if (!_alphaPass) {
         HgiShaderFunctionDesc fd;
@@ -403,7 +401,15 @@ void HydraHost::AlphaPass(bool premultiply)
         _alphaPass = std::make_unique<FullscreenPass>(_hgi.get(), fd, uint32_t(sizeof(AlphaConstants)));
     }
     AlphaConstants c{{float(sd.dimensions[0]), float(sd.dimensions[1])}, premultiply ? 1 : 0};
-    _alphaPass->Draw({src}, _alphaTex, &c);
+    _alphaPass->Draw({src}, target, &c);
+}
+
+// Ping-pong like an Hdx task: reads the context `color`, writes the host's texture and hands it on as `color`.
+void HydraHost::AlphaPass(bool premultiply)
+{
+    HgiTextureHandle const src = RawColorTexture();
+    if (!src) return;
+    DrawAlpha(src, _alphaTex, premultiply);
     _rc->SetTaskContextData(HdAovTokens->color, VtValue(_alphaTex));
     if (premultiply) _rc->SetTaskContextData(HdxAovTokens->colorIntermediate, VtValue(src));
 }
@@ -742,6 +748,12 @@ void HydraHost::Render()
     GfMatrix4d view, proj;
     if (_outline && CurrentCamera(&view, &proj))
         _published = _outline->Composite(RawColorTexture(), SceneDepthTexture(), view, proj, _w, _h, _selColor);
+    // Whatever `clear` says: a renderer can leave transparent parts without it. Opaque pixels keep their value.
+    HgiTextureHandle const shown = ColorTexture();
+    if (straightAlpha && shown) {
+        DrawAlpha(shown, _straightTex, false);
+        _published = _straightTex;
+    }
 }
 
 HgiTextureHandle HydraHost::SceneDepthTexture() const

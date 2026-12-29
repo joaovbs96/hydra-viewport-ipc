@@ -6,17 +6,21 @@ a stats request, input (a wheel step that is not a number is dropped), a texture
 the close-on-exec flag of the producer's socket and stop pipe (Linux), a window that is hidden at first and asks for textures, the version
 and caps negotiation (version 1 and 2 accepted; 3, a texture-only main and too large a size refused), and an unknown
 pixel format or colour space (exit code 2).
+sharing (not on Windows): the pictures in descriptors of files, which stand in for dma-bufs: the pool, the frames with and
+without a fence, a slot that is held, a resize, a change to CPU frames and back, a pool that cannot be made, and every
+reason for CPU frames from the start.
 shutdown: the steps, their order and the exit code after quit or SIGTERM (0), also when the parent dies next, and
 after the loss of the parent or the connection (4), a main loop and a renderer that take longer than a step may (0),
 the limits (7) for each of them, for a step that hangs, an output nobody reads and a main that never answers the
 hello, an output that is closed before the last lines (0), and SIGTERM during the exit, which ends the process at once.
 
-  python3 stand_in_main.py <test_producer> [--part transport|shutdown] [--frames N]
+  python3 stand_in_main.py <test_producer> [--part transport|sharing|shutdown] [--frames N]
 """
 import argparse
 import json
 import math
 import os
+import select
 import signal
 import socket
 import struct
@@ -26,8 +30,12 @@ import tempfile
 import time
 
 HEADER = struct.Struct("<IHH")
-K_HELLO, K_CPU_FRAME, K_APP, K_STATS, K_MODE = 1, 4, 5, 6, 8
-K_WELCOME, K_INPUT, K_RESIZE, K_VISIBILITY, K_SET_MODE, K_QUIT, K_STATS_REQ = 101, 103, 104, 105, 108, 109, 111
+K_HELLO, K_POOL, K_FRAME, K_CPU_FRAME, K_APP, K_STATS, K_MODE = 1, 2, 3, 4, 5, 6, 8
+K_WELCOME, K_RELEASE, K_INPUT, K_RESIZE, K_VISIBILITY, K_SET_MODE, K_QUIT, K_STATS_REQ = 101, 102, 103, 104, 105, 108, 109, 111
+CAP_TEXTURE, CAP_CPU, CAP_DMABUF = 1, 2, 8
+HANDLES = struct.Struct("<IIQ")
+POOL_HANDLES, FENCE_HANDLE = 1, 2
+LINEAR = 0x34325241, 0  # ARGB8888
 KEY_DOWN = struct.pack("<BBHIffff24s", 5, 0, 0, 0, 0, 0, 0, 0, b"a")
 
 STEPS = ["finish the GPU work", "let go of the shared picture", "release the renderer", "close the connection"]
@@ -166,7 +174,8 @@ def session(producer, frames, bottom_up=False):
     """Frames from the top row down, or from the bottom row up and with another colour space."""
     space = "p3" if bottom_up else "srgb"
     corner = b"\xff\x00\x00" if bottom_up else b"\x00\x00\xff"  # BGR at the left of the first row: blue below, red above
-    args = ["--hvp-colorspace", space] + (["--bottom-up"] if bottom_up else [])
+    alpha = "straight" if bottom_up else "premultiplied"
+    args = ["--hvp-colorspace", space] + (["--bottom-up", "--hvp-alpha", alpha] if bottom_up else [])
     with Server() as server:
         proc = start(producer, server, "--fps", "240", "--hvp-pool", "100000", *args)
         conn = server.accept()
@@ -180,7 +189,7 @@ def session(producer, frames, bottom_up=False):
         while seen < frames or not stats or not mode:
             kind, meta, tail = read_message(conn)
             if kind == K_CPU_FRAME:
-                assert (meta["fmt"], meta["cs"], meta["bottomUp"]) == ("bgra8", space, bottom_up), meta
+                assert (meta["fmt"], meta["cs"], meta["alpha"], meta["bottomUp"]) == ("bgra8", space, alpha, bottom_up), meta
                 assert json.loads(meta["meta"]).keys() == {"t0", "inputs"}, meta
                 assert tail[30 * 4:30 * 4 + 3] == corner, (tail[30 * 4:30 * 4 + 3], corner)
                 assert len(tail) == meta["w"] * meta["h"] * 4, (len(tail), meta)
@@ -243,6 +252,214 @@ def hidden_at_first(producer):
         err = proc.stderr.read()
         assert rc == 0, (rc, err)
         print(f"hidden at first: no frame before the window shows, quit rc {rc}")
+
+
+class HandleServer(Server):
+    """The main process's second socket, for descriptors."""
+    def take(self, kind, gen, number):
+        """Those of one message, which were sent before it."""
+        if self.conn is None:
+            self.accept()
+        data, fds, flags, _ = socket.recv_fds(self.conn, HANDLES.size, 16)
+        assert len(data) == HANDLES.size and not flags & socket.MSG_CTRUNC, (data, flags)
+        assert HANDLES.unpack(data) == (kind, gen, number), (HANDLES.unpack(data), kind, gen, number)
+        return fds
+
+
+def shared_welcome(caps=CAP_CPU | CAP_DMABUF, path="", node=b"/dev/dri/test", formats=(LINEAR,), mode=0, version=2, pid=None):
+    tail = struct.pack("<H", len(path)) + path.encode() + struct.pack("<H", len(node)) + node
+    tail += struct.pack("<H", len(formats)) + b"".join(struct.pack("<IQ", *f) for f in formats)
+    head = struct.pack("<IIIIfBB", version, pid or os.getpid(), 64, 48, 1.0, mode, 1)
+    return head + (struct.pack("<I", caps) if version > 1 else b"") + (tail if caps & CAP_DMABUF else b"")
+
+
+class Pictures:
+    """The main process's side of the pools."""
+    def __init__(self, conn, handles):
+        self.conn, self.handles, self.pool, self.fds, self.last = conn, handles, None, [], -1
+
+    def next(self, kinds=(K_FRAME,)):
+        while True:
+            kind, body, _ = read_message(self.conn)
+            if kind == K_POOL:
+                fds = self.handles.take(POOL_HANDLES, body["gen"], 3)
+                assert len(fds) == len(body["buffers"]) == 3, (fds, body)
+                assert (body["format"], body["alpha"], body["fourcc"], body["modifier"]) == ("bgra", "premultiplied", LINEAR[0], "0"), body
+                self.close()
+                self.pool, self.fds = body, fds
+            elif kind == K_FRAME and body.get("fence"):
+                (fd,) = self.handles.take(FENCE_HANDLE, body["gen"], body["seq"])
+                assert select.select([fd], [], [], 5)[0]
+                os.close(fd)
+            if kind in kinds:
+                return kind, body
+
+    def check(self, frame):
+        """The picture in the slot is that of the frame."""
+        pool = self.pool
+        assert (frame["gen"], frame["w"], frame["h"]) == (pool["gen"], pool["w"], pool["h"]), (frame, pool)
+        buffer = pool["buffers"][frame["slot"]]
+        assert buffer["stride"] > pool["w"] * 4 and buffer["offset"] > 0, buffer
+        for y in 0, pool["h"] - 1:
+            row = os.pread(self.fds[frame["slot"]], pool["w"] * 4, buffer["offset"] + y * buffer["stride"])
+            assert stamp_frame(row) == frame["seq"] & 0xFFFFFF, (y, stamp_frame(row), frame)
+
+    def release(self, frame):
+        send(self.conn, K_RELEASE, struct.pack("<II", frame["gen"], frame["slot"]))
+
+    def show(self, count):
+        for _ in range(count):
+            _, frame = self.next()
+            assert frame["seq"] > self.last, (frame, self.last)
+            self.last = frame["seq"]
+            self.check(frame)
+            self.release(frame)
+
+    def close(self):
+        for fd in self.fds:
+            os.close(fd)
+        self.fds = []
+
+
+def quit_and_read(proc, conn):
+    send(conn, K_QUIT)
+    drain(conn)
+    rc = proc.wait(timeout=10)
+    err = proc.stderr.read()
+    assert rc == 0, (rc, err)
+    return err
+
+
+def sharing(producer):
+    for fence in [], ["--fence"]:
+        with Server() as server, HandleServer() as handles:
+            proc = start(producer, server, "--share-files", "--fps", "240", *fence)
+            conn = server.accept()
+            _, hello, _ = read_message(conn)
+            assert (hello["v"], hello["vmax"], hello["capsMask"], hello["caps"]) == (1, 2, CAP_CPU | CAP_DMABUF, ["dmabuf", "cpu"]), hello
+            assert hello["node"] == "/dev/dri/test", hello
+            send(conn, K_WELCOME, shared_welcome(path=handles.path))
+            p = Pictures(conn, handles)
+            p.show(30)
+            # Nothing draws into a slot that is held: the others go on, and the picture stays.
+            _, held = p.next()
+            p.last = held["seq"]
+            for _ in range(20):
+                _, frame = p.next()
+                assert frame["slot"] != held["slot"], frame
+                p.check(frame)
+                p.release(frame)
+                p.last = frame["seq"]
+            p.check(held)
+            # The held slot goes with its pool, and its Release comes too late to matter.
+            old = p.pool["gen"]
+            send(conn, K_RESIZE, struct.pack("<IIf", 100, 80, 1.0))
+            while p.pool["gen"] == old:
+                _, frame = p.next()
+                p.last = frame["seq"]
+            assert (p.pool["w"], p.pool["h"]) == (100, 80), p.pool
+            p.release(held)
+            p.release(frame)
+            p.show(10)
+            # CPU frames, with the reason in the log, and shared ones again.
+            send(conn, K_SET_MODE, b"\x01" + b"because\n" + b"x" * 1000)
+            _, mode = p.next([K_MODE])
+            assert mode["mode"] == "cpu" and "why" not in mode, mode
+            p.next([K_CPU_FRAME])
+            send(conn, K_STATS_REQ)
+            assert p.next([K_STATS])[1]["cpu"] is True
+            send(conn, K_SET_MODE, b"\x00")
+            assert p.next([K_MODE])[1]["mode"] == "texture"
+            p.show(10)
+            err = quit_and_read(proc, conn)
+            assert "mode cpu=1 because " + "x" * 192 + "\n" in err, err
+            made = p.pool["gen"]
+            assert sorted(set(range(1, made + 1)) - {int(line.split()[1]) for line in err.splitlines() if line.endswith(" dropped")}) == [made - 1], err
+            p.close()
+            print(f"shared pictures{' with fences' if fence else ''}: held slot, resize, CPU frames and back ok")
+
+    def falls_back(name, change, why, args=(), env=None, offered=True):
+        with Server() as server, HandleServer() as handles:
+            proc = subprocess.Popen([producer, "--hvp-pipe", server.path, "--no-gpu", "--share-files", *args], stderr=subprocess.PIPE, text=True,
+                                    env={**os.environ, **(env or {})})
+            conn = server.accept()
+            _, hello, _ = read_message(conn)
+            assert bool(hello["capsMask"] & CAP_DMABUF) == offered and not hello["capsMask"] & CAP_TEXTURE, hello
+            welcome = shared_welcome(**{"path": handles.path, **change})
+            send(conn, K_WELCOME, welcome[:-1] if name == "a welcome cut short" else welcome)
+            p = Pictures(conn, handles)
+            kind, body = p.next([K_MODE, K_FRAME, K_POOL])
+            assert kind == K_MODE and body["mode"] == "cpu" and body.get("why", "") == why, (name, kind, body)
+            kind, _ = p.next([K_CPU_FRAME, K_FRAME, K_POOL])
+            assert kind == K_CPU_FRAME, (name, kind)
+            quit_and_read(proc, conn)
+            print(f"CPU frames for {name}: {why or 'no reason to give'}")
+
+    name = 'a "card" ' * 200
+    with Server() as server:
+        proc = start(producer, server, "--share-files", "--adapter", name)
+        assert read_message(server.accept())[1]["adapter"] == name
+        proc.kill()  # it only waits for the welcome
+        proc.communicate()
+    print("a long name of the graphics card ok")
+
+    falls_back("an app of version 1", {"caps": 0, "version": 1}, "")
+    falls_back("an app without shared pictures", {"caps": CAP_CPU}, "")
+    falls_back("textures of another kind", {"caps": CAP_CPU | CAP_TEXTURE}, "")
+    falls_back("HVP_FRAMES", {"caps": CAP_CPU}, "", env={"HVP_FRAMES": "cpu"}, offered=False)
+    falls_back("another card", {"node": b"/dev/dri/other"}, "the app draws on another graphics card, /dev/dri/other and not /dev/dri/test")
+    falls_back("no formats", {"formats": ()}, "the app imports no format")
+    falls_back("another format", {"formats": [(LINEAR[0], 1)]}, "the app does not import the format of the pictures")
+    falls_back("a welcome cut short", {}, "the welcome's import formats are malformed")
+    falls_back("a pool that cannot be made", {}, "no pictures, as asked", ["--fail-pool", "1"])
+    falls_back("no second socket", {"path": ""}, "the app has no socket for the pictures")
+    falls_back("a second socket with too long a path", {"path": "/" + 106 * "x"},
+               "the path of the app's socket for the pictures is too long" if sys.platform == "darwin" else
+               "cannot connect to the app's socket for the pictures")
+    falls_back("a second socket that is gone", {"path": "/nowhere/s"}, "cannot connect to the app's socket for the pictures")
+    if sys.platform in ("linux", "darwin"):
+        # Its parent lives as long as this process, so that the producer goes on.
+        falls_back("another process's socket", {"pid": os.getppid()}, "the socket for the pictures is another process's")
+
+    # The second pool cannot be made: the resize goes on with CPU frames.
+    with Server() as server, HandleServer() as handles:
+        proc = start(producer, server, "--share-files", "--fail-pool", "2")
+        conn = server.accept()
+        read_message(conn)
+        send(conn, K_WELCOME, shared_welcome(path=handles.path, node=b""))
+        p = Pictures(conn, handles)
+        p.show(5)
+        send(conn, K_RESIZE, struct.pack("<IIf", 100, 80, 1.0))
+        _, mode = p.next([K_MODE])
+        assert (mode["mode"], mode["why"]) == ("cpu", "no pictures, as asked"), mode
+        _, frame = p.next([K_CPU_FRAME])
+        assert (frame["w"], frame["h"]) == (100, 80), frame
+        quit_and_read(proc, conn)
+        p.close()
+        print("CPU frames after a resize that cannot be shared")
+
+    # The second socket goes away while the frames have fences, or nobody reads it.
+    for closed in True, False:
+        with Server() as server, HandleServer() as handles:
+            proc = start(producer, server, "--share-files", "--fence", "--fps", "1000")
+            conn = server.accept()
+            read_message(conn)
+            send(conn, K_WELCOME, shared_welcome(path=handles.path))
+            p = Pictures(conn, handles)
+            p.show(5)
+            if closed:
+                handles.conn.close()
+            while True:
+                kind, body, _ = read_message(conn)
+                if kind == K_MODE:
+                    break
+                assert kind == K_FRAME, kind
+                p.release(body)
+            assert (body["mode"], body["why"]) == ("cpu", "a fence could not be sent"), body
+            p.next([K_CPU_FRAME])
+            quit_and_read(proc, conn)
+            p.close()
+            print(f"CPU frames when the second socket is {'closed' if closed else 'full'}")
 
 
 def shutdown_steps(err):
@@ -396,10 +613,10 @@ def wrong_value(producer, option, value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("producer")
-    parser.add_argument("--part", choices=["transport", "shutdown"])
+    parser.add_argument("--part", choices=["transport", "sharing", "shutdown"])
     parser.add_argument("--frames", type=int, default=200)
     args = parser.parse_args()
-    if args.part != "shutdown":
+    if args.part in (None, "transport"):
         session(args.producer, args.frames)
         session(args.producer, args.frames, bottom_up=True)
         hidden_at_first(args.producer)
@@ -408,7 +625,10 @@ def main():
         refused(args.producer, struct.pack("<IIIIfBBI", 2, os.getpid(), 16385, 64, 1.0, 1, 1, 2), "pool creation failed")
         wrong_value(args.producer, "--hvp-format", "bgra")
         wrong_value(args.producer, "--hvp-colorspace", "rec709")
-    if args.part != "transport":
+        wrong_value(args.producer, "--hvp-alpha", "opaque")
+    if args.part in (None, "sharing") and os.name != "nt":
+        sharing(args.producer)
+    if args.part in (None, "shutdown"):
         shutdown(args.producer)
     return 0
 

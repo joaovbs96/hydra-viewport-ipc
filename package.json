@@ -6,16 +6,32 @@
   "license": "Apache-2.0",
   "repository": "github:joaovbs96/hydra-viewport-ipc",
   "main": "surface/electron/main.js",
+  "types": "surface/electron/main.d.ts",
   "exports": {
-    ".": "./surface/electron/main.js",
+    ".": {
+      "types": "./surface/electron/main.d.ts",
+      "default": "./surface/electron/main.js"
+    },
     "./preload.js": "./surface/electron/preload.js",
     "./hydra-viewport.js": "./surface/electron/hydra-viewport.js"
   },
   "files": [
     "surface/electron/main.js",
+    "surface/electron/main.d.ts",
+    "surface/electron/share.js",
     "surface/electron/wire.js",
     "surface/electron/preload.js",
     "surface/electron/hydra-viewport.js",
+    "surface/electron/native/addon.cpp",
+    "surface/electron/native/build.sh",
+    "surface/electron/native/formats_linux.cpp",
+    "surface/electron/native/prebuilt/*.node",
+    "surface/electron/native/share.h",
+    "surface/electron/native/share_dmabuf.cpp",
+    "surface/electron/native/share_mac.cpp",
+    "surface/producer/src/protocol.h",
+    "surface/producer/src/surface_port.cpp",
+    "surface/producer/src/surface_port.h",
     "NOTICE"
   ],
   "peerDependencies": {

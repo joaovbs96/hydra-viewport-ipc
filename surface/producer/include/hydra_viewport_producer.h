@@ -1,6 +1,7 @@
 // Viewport surface producer library. No USD, no Hydra: frames out, input in.
 // A renderer fills pool slots (GPU copy or CPU upload) and presents them. Windows shares D3D11 textures with the
-// main process, the one with the window; Linux and macOS send every frame as CPU rows over a Unix domain socket.
+// main process, the one with the window. Linux and macOS share the pictures that a BufferSource makes, and without one
+// send every frame as CPU rows over a Unix domain socket.
 #pragma once
 #include <cstddef>
 #include <cstdint>
@@ -25,6 +26,8 @@ constexpr uint32_t kMinProtocolVersion = 1;
 enum class PixelFormat : uint32_t { Bgra8 = 1, Rgba8 = 2, Rgba16F = 3 };
 // Declared with the pool: the main process shows the textures in this colour space.
 enum class ColorSpace : uint32_t { Srgb = 1, LinearSrgb = 2, DisplayP3 = 3 };
+// Whether the colours are multiplied with their alpha. Opaque pictures are the same either way.
+enum class Alpha : uint32_t { Premultiplied = 1, Straight = 2 };
 
 // Limits of the shutdown, 0 for none. The first two are long: an app can be healthy and busy for as long as a large
 // scene opens or a graphics driver compiles.
@@ -39,20 +42,65 @@ struct ShutdownLimits {
 #endif
 };
 
+#ifndef _WIN32
+// A picture that both processes can use. The library sends the main process a reference of its own.
+struct SharedBuffer {
+    int fd = -1;                      // Dmabuf: the descriptor
+#ifdef __APPLE__
+    void* surface = nullptr;          // IOSurface: the IOSurfaceRef
+#endif
+    uint32_t stride = 0, offset = 0;  // of the rows, in bytes
+};
+struct SharedPictures {
+    uint32_t fourcc = 0;              // Dmabuf: the DRM format; IOSurface: the pixel format
+    uint64_t modifier = 0;            // Dmabuf: of the DRM format, 0 for linear
+    std::vector<SharedBuffer> buffers;
+};
+struct ImportFormat { uint32_t fourcc; uint64_t modifier; };
+
+// Makes the pictures of the slots on the graphics card, and keeps them until Drop. It has to outlive the surface, which
+// calls it from Surface::Create, PollEvent, ReleaseFrames and its destructor.
+class BufferSource {
+public:
+    enum class Kind { IOSurface, Dmabuf };
+    virtual ~BufferSource() = default;
+    virtual Kind BufferKind() const = 0;
+    // The graphics card's name, for people: Surface::AdapterName. Empty: not known.
+    virtual std::string AdapterName() const { return {}; }
+    // Linux: the render node of the graphics card, as in /dev/dri/renderD128. Empty: not known.
+    virtual std::string RenderNode() const { return {}; }
+    // `count` pictures for the pool `gen`: a slot's `gen` and `index` name one of them. For Dmabuf only in one of the
+    // `formats`, which the main process can import. False: `error` says why there are none, and the frames go as CPU rows.
+    virtual bool Make(uint32_t gen, uint32_t width, uint32_t height, PixelFormat format, uint32_t count,
+                      const std::vector<ImportFormat>& formats, SharedPictures* out, std::string* error) = 0;
+    // The library is done with the pool. The main process may still show one of its pictures, so nothing may draw into it.
+    virtual void Drop(uint32_t gen) = 0;
+};
+#endif
+
 struct Options {
     std::string pipeName;            // pipe (Windows) or socket path that the main process made for this launch
     uint64_t adapterLuid = 0;        // the main process's graphics card; 0: by vendorId and deviceId
     uint32_t vendorId = 0, deviceId = 0;  // its PCI ids; 0: the fastest card, or any device of the vendor
-    uint32_t poolSize = 6;           // 2 to 16
+    uint32_t poolSize = 6;           // 2 to 16; a BufferSource is asked for 3 at most
     PixelFormat format = PixelFormat::Bgra8;
     ColorSpace colorSpace = ColorSpace::Srgb;
+    // What the pictures have, as it is told to the main process. Only the producer knows it: the command line leaves it alone.
+    Alpha alpha = Alpha::Premultiplied;
+    // What the main process asks for with --hvp-alpha. A producer that draws its pictures so sets `alpha` to it.
+    Alpha alphaAsked = Alpha::Premultiplied;
     ShutdownLimits shutdownLimits;   // see BeginShutdown
-    bool cpuOnly = false;            // no graphics device: only PresentPixels (always so on Linux and macOS)
+    bool cpuOnly = false;            // no graphics device: only PresentPixels
+#ifndef _WIN32
+    // Null, or HVP_FRAMES=cpu in the environment: every frame goes as CPU rows. macOS: see hydra_viewport_iosurface.h.
+    BufferSource* buffers = nullptr;
+#endif
     uint32_t connectTimeoutMs = 10000;
 };
 
-// Reads --hvp-pipe, --hvp-luid, --hvp-vendor, --hvp-device, --hvp-pool, --hvp-format, --hvp-colorspace, --hvp-answer-limit,
-// --hvp-renderer-limit, --hvp-step-limit and --hvp-exit-limit (ShutdownLimits, in milliseconds). Skips any other argument.
+// Reads --hvp-pipe, --hvp-luid, --hvp-vendor, --hvp-device, --hvp-pool, --hvp-format, --hvp-colorspace, --hvp-alpha,
+// --hvp-answer-limit, --hvp-renderer-limit, --hvp-step-limit and --hvp-exit-limit (ShutdownLimits, in milliseconds). Skips
+// any other argument.
 // False without --hvp-pipe, or for a value that its option does not take: `error`, if given, says why.
 bool ParseCommandLine(int argc, char** argv, Options* out, std::string* error);
 
@@ -73,7 +121,7 @@ struct Event {
     uint32_t width = 0, height = 0;
     float dpr = 1.0f;                // Resize
     bool visible = true;             // Visibility: the first event when the window is hidden at the start
-    bool cpuMode = false;            // ModeChanged
+    bool cpuMode = false;            // ModeChanged: present the current picture again, the last one may not have been shown
     InputKind inputKind = InputKind::PointerMove;
     uint8_t button = 0;
     uint16_t mods = 0;               // 1 shift, 2 ctrl, 4 alt, 8 meta
@@ -81,7 +129,7 @@ struct Event {
     float x = 0, y = 0, dx = 0, dy = 0;  // frame pixels; dx, dy: wheel delta or move delta
     char key[24] = {};               // named as in the web's KeyboardEvent.key, null terminated
     std::vector<uint8_t> app;        // App: opaque bytes from the main process
-    std::string reason;              // Shutdown
+    std::string reason;              // Shutdown; ModeChanged: why, if the main process says so
     int exitCode = kExitQuit;        // Shutdown: the code the process should exit with
 };
 
@@ -93,7 +141,7 @@ struct Slot {
 #ifdef _WIN32
     ID3D11Texture2D* texture = nullptr;
 #else
-    uint8_t* pixels = nullptr;
+    uint8_t* pixels = nullptr;       // null: the picture is the BufferSource's
     size_t rowPitch = 0;
 #endif
     uint32_t width = 0, height = 0;
@@ -101,9 +149,14 @@ struct Slot {
 };
 
 struct PresentInfo {
-    uint64_t frame = 0;
+    uint64_t frame = 0;              // its number, never lower than that of the frame before
     bool bottomUp = false;           // row 0 is the bottom of the picture
     std::string metadata;            // opaque to the library, sent with the frame
+#ifndef _WIN32
+    // Dmabuf: a sync_file that is signalled when the picture is finished. The library closes it. Without one the picture
+    // has to be finished before Present.
+    int fence = -1;
+#endif
 };
 
 struct Stats {
@@ -130,11 +183,16 @@ public:
     virtual bool AcquireSlot(Slot* out) = 0;
     // Copies host pixels into the slot texture (RGBA8, BGRA8 or RGBA16F rows).
     virtual bool UploadCpu(const Slot& slot, const void* pixels, size_t rowPitch, PixelFormat srcFormat) = 0;
-    // Waits for the GPU, then announces the slot (texture mode) or sends its pixels (CPU mode).
+    // Announces the slot (texture mode) or sends its pixels (CPU mode). On Windows it first waits for the GPU.
     virtual bool Present(const Slot& slot, const PresentInfo& info) = 0;
     // Gives an acquired slot back without presenting it.
     virtual void Cancel(const Slot& slot) = 0;
-    // Sends host pixels as a CPU frame, or through a slot in texture mode; width and height are the pool size.
+#ifndef _WIN32
+    // The pictures of the BufferSource cannot be filled any more: the frames go as CPU rows after the next ModeChanged event.
+    // Only on the thread that calls PollEvent.
+    virtual void StopSharing(const std::string& why) = 0;
+#endif
+    // Sends host pixels as a CPU frame, on Windows through a slot in texture mode; width and height are the pool size.
     virtual bool PresentPixels(const void* pixels, size_t rowPitch, PixelFormat srcFormat, const PresentInfo& info) = 0;
 
     virtual bool SendApp(const void* bytes, size_t size) = 0;

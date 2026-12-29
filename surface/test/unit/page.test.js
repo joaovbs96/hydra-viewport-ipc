@@ -7,13 +7,15 @@ const { EventEmitter } = require('node:events');
 const path = require('node:path');
 const { Window, electron, sleep, textures, until } = require('./stand_ins.js');
 const { SurfaceHost } = require('../../electron/main.js');
+const share = require('../../electron/share.js');
 const wire = require('../../electron/wire.js');
 
 const RELEASE = 102, INPUT = 103, RESIZE = 104, VISIBILITY = 105, READY = 106, APP = 107, SET_MODE = 108;
 const HIDDEN = '00', SHOWN = '01', TEXTURES = '00', ROWS = '01';
 
 // A host whose producer sends what the test says, with shared textures as on Windows or without them.
-function makeHost(t, window, { shared = true, ...options } = {}) {
+function makeHost(t, window, { shared = true, openChannel = () => null, ...options } = {}) {
+  t.mock.method(share, 'open', openChannel);
   const host = new SurfaceHost({ webContents: window, producerPath: process.execPath,
     producerArgs: [path.join(__dirname, 'fake_producer.js'), 'scripted'], restartDelaysMs: [10], log: () => {}, ...options });
   Object.assign(host, { canShare: shared, mode: shared ? 'texture' : 'cpu' });
@@ -268,6 +270,23 @@ test('the producer gets the graphics card of Electron, and one with another card
   assert.equal(other.host.fallbackReason, 'adapter-mismatch');
 });
 
+test('pictures are shared with the card that draws the page, also when that is another one later', { skip: process.platform !== 'linux' }, async (t) => {
+  t.after(() => { electron.driver = ''; });
+  electron.driver = 'one';
+  const opened = [];
+  const { host, element } = await open(t, { openChannel: async (_log, ...args) => { opened.push(args); return null; } });
+  element.canvas.restoreContext();
+  await sleep(50);
+  assert.deepEqual([host.mode, opened], ['texture', [['one', 2]]]);
+  electron.driver = 'two';
+  element.canvas.restoreContext();
+  await until(() => host.mode === 'cpu');
+  assert.equal(host.fallbackReason, 'adapter-mismatch: the page is drawn by "two" now');
+  host.retryTexture();
+  await until(() => opened.length === 2 && host.run?.hello);
+  assert.deepEqual([host.mode, opened[1]], ['texture', ['two', 2]]);
+});
+
 test('at most two CPU frames are on their way to the page, and only the newest one waits', async (t) => {
   const { window, host, element } = await open(t, { shared: false });
   const answers = [];
@@ -295,6 +314,37 @@ test('without WebGL the rows are converted here', async (t) => {
   assert.deepEqual(await draw('rgba8', 'p3', true, rows), ['display-p3', 40, 50, 60, 255, 10, 20, 30, 255]);
   element.setAlpha(true);  // the curve is for the colour without its alpha: red is 0.5, not 0.25
   assert.deepEqual(await draw('rgba8', 'linear', false, '40008080' + '00000000'), ['srgb', 188, 0, 255, 128, 0, 0, 0, 0]);
+});
+
+test('the colours of a frame reach the shader as they are', async (t) => {
+  const { window, host, element } = await open(t);
+  tell(host, pool, { gen: 0, ...SIZE, format: 'bgra', colorSpace: 'srgb', handles: ['11'] });
+  sendFrame(host, 0, 0);
+  await window.drawNext(element);
+  assert.equal(element.canvas.premultiplied, true, 'or Chromium divides those of a video frame by their alpha');
+  const { window: other, host: rows, element: flat } = await open(t, { shared: false });
+  tell(rows, cpuFrame, { seq: 0, w: 1, h: 1, fmt: 'rgba8', cs: 'srgb', bottomUp: false }, 'ff800080');
+  await other.drawNext(flat);
+  assert.equal(flat.canvas.premultiplied, false);
+});
+
+test('colours that are not multiplied with their alpha are, for the canvas', async (t) => {
+  const { window, host, element } = await open(t);
+  for (const [gen, alpha] of [undefined, 'premultiplied', 'straight'].entries()) {
+    tell(host, pool, { gen, ...SIZE, format: 'bgra', colorSpace: 'srgb', alpha, handles: ['11'] });
+    sendFrame(host, gen, 0);
+    await window.drawNext(element);
+    assert.equal(element.canvas.uniforms.straight, alpha === 'straight');
+  }
+  const { window: other, host: rows, element: flat } = await open(t, { shared: false }, { hasWebGL: false });
+  const draw = async (alpha) => {
+    tell(rows, cpuFrame, { seq: 0, w: 1, h: 2, fmt: 'rgba8', cs: 'srgb', alpha, bottomUp: false }, 'ff800080' + 'ff800000');
+    await other.drawNext(flat);
+    return [...flat.canvas.drawn.at(-1).data];
+  };
+  assert.deepEqual(await draw('straight'), [128, 64, 0, 255, 0, 0, 0, 255], 'over black');
+  flat.setAlpha(true);
+  assert.deepEqual((await draw('straight')).slice(0, 4), [255, 128, 0, 128]);
 });
 
 test('messages and input go through as they are', async (t) => {

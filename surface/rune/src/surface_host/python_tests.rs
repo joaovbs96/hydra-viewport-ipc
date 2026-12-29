@@ -109,7 +109,7 @@ fn a_v2_producer_gets_the_common_caps() {
     let b = welcome_for("v2", r#"{"v": 2, "capsMask": 3}"#).unwrap();
     assert_eq!(b.len(), 8 + 26);
     assert_eq!(b[8..12], [2, 0, 0, 0]);
-    assert_eq!(u32::from_le_bytes(b[30..34].try_into().unwrap()), proto::caps());
+    assert_eq!(u32::from_le_bytes(b[30..34].try_into().unwrap()), proto::CAP_CPU);
 }
 
 #[test]

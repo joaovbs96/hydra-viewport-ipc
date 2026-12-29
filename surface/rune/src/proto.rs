@@ -12,10 +12,33 @@ pub const MIN_PROTOCOL: u32 = 1;
 /// Frame kinds, as the hello's `capsMask` and the welcome's caps (protocol 2).
 pub const CAP_TEXTURE: u32 = 1;
 pub const CAP_CPU: u32 = 2;
+pub const CAP_IOSURFACE: u32 = 4;
+pub const CAP_DMABUF: u32 = 8;
+/// Those of them that need no copy through memory.
+pub const CAP_SHARED: u32 = CAP_TEXTURE | CAP_IOSURFACE | CAP_DMABUF;
 
-/// The frame kinds this side takes: shared textures only where it can import them.
-pub fn caps() -> u32 {
-    if cfg!(windows) { CAP_TEXTURE | CAP_CPU } else { CAP_CPU }
+/// The kinds of messages with descriptors.
+#[cfg_attr(windows, allow(dead_code))]
+pub const POOL_HANDLES: u32 = 1;
+#[cfg_attr(windows, allow(dead_code))]
+pub const FENCE_HANDLE: u32 = 2;
+/// The most slots of a pool.
+#[cfg_attr(windows, allow(dead_code))]
+pub const MAX_SLOTS: usize = 16;
+const MAX_PATH: usize = 107;
+const MAX_NODE: usize = 255;
+const MAX_FORMATS: usize = 1024;
+const MAX_REASON: usize = 200;
+
+/// What this side can import when it takes dma-bufs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImportTarget {
+    /// The socket for descriptors, or nothing when none can come.
+    pub path: String,
+    /// The render node of its graphics card, or nothing when it is not known.
+    pub node: String,
+    /// DRM formats and modifiers.
+    pub formats: Vec<(u32, u64)>,
 }
 
 /// A whole number of a message; 0 when it is missing, or too large for 32 bits.
@@ -23,9 +46,9 @@ pub fn number(message: &Value, key: &str) -> u32 {
     message[key].as_u64().and_then(|n| n.try_into().ok()).unwrap_or(0)
 }
 
-/// The version and caps to use with the producer that sent this hello, or why there is none. `v` is the
-/// oldest version it speaks and `vmax` the newest; an early producer sends only `v`.
-pub fn agree(hello: &Value) -> Result<(u32, u32), Stop> {
+/// The version and caps to use with the producer that sent this hello, or why there is none, on a side that takes the
+/// frame kinds `ours`. `v` is the oldest version it speaks and `vmax` the newest; an early producer sends only `v`.
+pub fn agree(hello: &Value, ours: u32) -> Result<(u32, u32), Stop> {
     let oldest = number(hello, "v");
     let newest = number(hello, "vmax").max(oldest);
     let version = newest.min(PROTOCOL);
@@ -33,7 +56,11 @@ pub fn agree(hello: &Value) -> Result<(u32, u32), Stop> {
         return Err(Stop::Protocol { oldest, newest });
     }
     // A producer before capsMask sends every frame kind.
-    let caps = caps() & hello["capsMask"].as_u64().map_or(CAP_TEXTURE | CAP_CPU, |m| m as u32);
+    let mut caps = ours & hello["capsMask"].as_u64().map_or(CAP_TEXTURE | CAP_CPU, |m| m as u32);
+    if version < 2 {
+        // Its welcome has no caps: the producer goes by those that every version has.
+        caps &= CAP_TEXTURE | CAP_CPU;
+    }
     if caps == 0 {
         return Err(Stop::Frames);
     }
@@ -70,8 +97,9 @@ pub fn message(kind: u16, payload: &[u8]) -> Vec<u8> {
     m
 }
 
-/// The reply to the hello, in the agreed `version`; from protocol 2 it ends with the agreed caps.
-pub fn welcome(version: u32, caps: u32, main_pid: u32, cpu: bool, view: &View) -> Vec<u8> {
+/// The reply to the hello, in the agreed `version`; from protocol 2 it ends with the agreed caps, and for dma-bufs with
+/// what this side can import.
+pub fn welcome(version: u32, caps: u32, main_pid: u32, cpu: bool, view: &View, target: &ImportTarget) -> Vec<u8> {
     let mut b = Vec::with_capacity(26);
     for v in [version, main_pid, view.w, view.h] {
         b.extend_from_slice(&v.to_le_bytes());
@@ -81,7 +109,28 @@ pub fn welcome(version: u32, caps: u32, main_pid: u32, cpu: bool, view: &View) -
     b.push(view.visible as u8);
     if version >= 2 {
         b.extend_from_slice(&caps.to_le_bytes());
+        if caps & CAP_DMABUF != 0 {
+            for (text, most) in [(&target.path, MAX_PATH), (&target.node, MAX_NODE)] {
+                // One that is too long is as good as none.
+                let text = Some(text.as_bytes()).filter(|t| t.len() <= most).unwrap_or_default();
+                b.extend_from_slice(&(text.len() as u16).to_le_bytes());
+                b.extend_from_slice(text);
+            }
+            let formats = &target.formats[..target.formats.len().min(MAX_FORMATS)];
+            b.extend_from_slice(&(formats.len() as u16).to_le_bytes());
+            for (fourcc, modifier) in formats {
+                b.extend_from_slice(&fourcc.to_le_bytes());
+                b.extend_from_slice(&modifier.to_le_bytes());
+            }
+        }
     }
+    b
+}
+
+/// Asks for CPU frames, or for shared ones, and says why.
+pub fn set_mode(cpu: bool, why: &str) -> Vec<u8> {
+    let mut b = vec![cpu as u8];
+    b.extend_from_slice(&why.as_bytes()[..why.floor_char_boundary(MAX_REASON)]);
     b
 }
 
@@ -119,17 +168,44 @@ mod tests {
     // The byte layouts of protocol.h, which the producer's own tests check as well.
     #[test]
     fn welcome_v1_bytes() {
-        let b = welcome(1, CAP_TEXTURE | CAP_CPU, 4242, true, &VIEW);
+        let b = welcome(1, CAP_TEXTURE | CAP_CPU, 4242, true, &VIEW, &ImportTarget::default());
         assert_eq!(b, [0x01, 0, 0, 0, 0x92, 0x10, 0, 0, 0, 0x05, 0, 0, 0xd0, 0x02, 0, 0, 0, 0, 0xa0, 0x3f, 0x01, 0x01]);
     }
 
     #[test]
     fn welcome_v2_appends_caps() {
-        let b = welcome(2, CAP_TEXTURE | CAP_CPU, 4242, true, &VIEW);
+        let b = welcome(2, CAP_TEXTURE | CAP_CPU, 4242, true, &VIEW, &ImportTarget::default());
         assert_eq!(b.len(), 26);
         assert_eq!(b[0..4], [2, 0, 0, 0]);
-        assert_eq!(b[4..22], welcome(1, 0, 4242, true, &VIEW)[4..22]);
+        assert_eq!(b[4..22], welcome(1, 0, 4242, true, &VIEW, &ImportTarget::default())[4..22]);
         assert_eq!(b[22..26], [0x03, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_welcome_for_dma_bufs_ends_with_the_import_target() {
+        let mut target = ImportTarget {
+            path: "/s".into(),
+            node: "card".into(),
+            formats: vec![(0x3432_5241, 0), (0x3432_5241, 0x0100_0000_0000_0001)],
+        };
+        let b = welcome(2, CAP_CPU | CAP_DMABUF, 1, false, &VIEW, &target);
+        assert_eq!(b[22..26], [0x0a, 0, 0, 0]);
+        // The bytes that the producer's own test reads.
+        let mut end = b"\x02\0/s\x04\0card\x02\0".to_vec();
+        end.extend_from_slice(b"AR24\0\0\0\0\0\0\0\0AR24\x01\0\0\0\0\0\0\x01");
+        assert_eq!(b[26..], end);
+        // Never more than the producer takes.
+        target = ImportTarget { path: "p".repeat(108), node: "n".repeat(256), formats: vec![(1, 2); 2000] };
+        let b = welcome(2, CAP_CPU | CAP_DMABUF, 1, false, &VIEW, &target);
+        assert_eq!((b.len(), &b[26..32]), (32 + 1024 * 12, &[0, 0, 0, 0, 0, 4][..]));
+    }
+
+    #[test]
+    fn the_reason_of_a_mode_is_short() {
+        assert_eq!(set_mode(true, "why"), b"\x01why");
+        assert_eq!(set_mode(false, ""), [0]);
+        assert_eq!(set_mode(true, &"\u{e9}".repeat(150)).len(), 201);
+        assert_eq!(set_mode(true, &format!("a{}", "\u{e9}".repeat(150))).len(), 200);
     }
 
     #[test]
@@ -172,7 +248,21 @@ mod tests {
         ] {
             assert_eq!(number(wire, name), u32::from(ours), "{name}");
         }
-        assert_eq!((number(wire, "kCapTexture"), number(wire, "kCapCpu")), (CAP_TEXTURE, CAP_CPU));
+        for (name, ours) in [
+            ("kCapTexture", CAP_TEXTURE),
+            ("kCapCpu", CAP_CPU),
+            ("kCapIOSurface", CAP_IOSURFACE),
+            ("kCapDmabuf", CAP_DMABUF),
+            ("kPoolHandles", POOL_HANDLES),
+            ("kFenceHandle", FENCE_HANDLE),
+            ("kMaxSlots", MAX_SLOTS as u32),
+            ("kMaxPath", MAX_PATH as u32),
+            ("kMaxNode", MAX_NODE as u32),
+            ("kMaxFormats", MAX_FORMATS as u32),
+            ("kMaxReason", MAX_REASON as u32),
+        ] {
+            assert_eq!(number(wire, name), ours, "{name}");
+        }
         let library = include_str!("../../producer/include/hydra_viewport_producer.h");
         assert_eq!(
             (number(library, "kMinProtocolVersion"), number(library, "kProtocolVersion")),
@@ -182,7 +272,7 @@ mod tests {
 
     #[test]
     fn hello_versions() {
-        let version = |h: Value| agree(&h).map(|a| a.0);
+        let version = |h: Value| agree(&h, CAP_TEXTURE | CAP_CPU).map(|a| a.0);
         assert_eq!(version(json!({ "v": 1 })), Ok(1));
         assert_eq!(version(json!({ "v": 2, "capsMask": 3 })), Ok(2));
         assert_eq!(version(json!({ "v": 1, "vmax": 2, "capsMask": 3 })), Ok(2));
@@ -200,9 +290,18 @@ mod tests {
 
     #[test]
     fn hello_caps() {
-        assert_eq!(agree(&json!({ "v": 1 })).unwrap().1, caps());
-        assert_eq!(agree(&json!({ "v": 1, "vmax": 2, "capsMask": CAP_CPU })).unwrap().1, CAP_CPU);
-        assert_eq!(agree(&json!({ "v": 1, "capsMask": 0 })), Err(Stop::Frames));
+        let caps = |hello: Value, ours| agree(&hello, ours).map(|a| a.1);
+        let windows = CAP_TEXTURE | CAP_CPU;
+        assert_eq!(caps(json!({ "v": 1 }), windows), Ok(windows));
+        assert_eq!(caps(json!({ "v": 1, "vmax": 2, "capsMask": CAP_CPU }), windows), Ok(CAP_CPU));
+        assert_eq!(caps(json!({ "v": 1, "capsMask": 0 }), windows), Err(Stop::Frames));
+        // Dma-bufs need both sides, and a version whose welcome can say so. A producer of before never means them.
+        let linux = CAP_CPU | CAP_DMABUF;
+        assert_eq!(caps(json!({ "v": 1, "vmax": 2, "capsMask": linux }), linux), Ok(linux));
+        assert_eq!(caps(json!({ "v": 1, "vmax": 2, "capsMask": linux }), CAP_CPU), Ok(CAP_CPU));
+        assert_eq!(caps(json!({ "v": 1, "vmax": 2, "capsMask": linux }), CAP_CPU | CAP_IOSURFACE), Ok(CAP_CPU));
+        assert_eq!(caps(json!({ "v": 1, "capsMask": linux }), linux), Ok(CAP_CPU));
+        assert_eq!(caps(json!({ "v": 1 }), linux), Ok(CAP_CPU));
     }
 
     #[test]

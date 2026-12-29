@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "hydra_viewport_producer.h"
@@ -19,13 +20,23 @@ namespace hvp::detail {
 std::string JsonEscape(const std::string& s);
 const char* FormatName(PixelFormat f, bool cpu);
 const char* ColorSpaceName(ColorSpace c);
+const char* AlphaName(Alpha a);
 size_t BytesPerPixel(PixelFormat f);
 // Copies a picture from RGBA8 to BGRA8, or back.
 void SwapRedAndBlue(const void* src, size_t srcPitch, uint8_t* dst, size_t dstPitch, uint32_t w, uint32_t h);
 
 // Reads the Welcome: a version from kMinProtocolVersion to kProtocolVersion, and the caps that the main process accepts
-// (all of them for a version 1 Welcome, which has none). False and `err` set otherwise.
+// (textures and CPU frames for a version 1 Welcome, which has none). False and `err` set otherwise.
 bool ParseWelcome(const std::vector<uint8_t>& body, proto::Welcome* w, uint32_t* caps, std::string* err);
+
+// What a main process with kCapDmabuf can import, from the end of its Welcome.
+struct ImportTarget {
+    std::string path;  // of its socket for descriptors, or empty
+    std::string node;  // the render node of its graphics card, or empty
+    std::vector<std::pair<uint32_t, uint64_t>> formats;  // DRM format and modifier
+};
+// False: the end is cut short or too long.
+bool ParseImportTarget(const std::vector<uint8_t>& welcome, ImportTarget* target);
 
 // Limits the time until the connection stands: nothing notices before that the parent is gone. 0: it stands.
 void LimitConnect(uint32_t limitMs);
@@ -71,6 +82,7 @@ protected:
     virtual bool SupportsTextures() const = 0;  // false: frames always go as CPU rows
 
     // Builds the pool for this frame size. False: the size is too large or there is no memory, and the old pool stays.
+    // Changes to CPU mode when the pictures cannot be shared.
     bool SetSize(uint32_t w, uint32_t h);
     // slotPart, then seq (PresentInfo::frame), w, h, bottomUp, cs (colour space), tUs (WallClockUs), meta (a string).
     std::string FrameJson(const PresentInfo& info, const std::string& slotPart, uint32_t w, uint32_t h);
@@ -98,6 +110,7 @@ protected:
     std::atomic<uint32_t> gen_{0};  // GetStats reads it on the reader's thread
     uint32_t w_ = 0, h_ = 0, nextSlot_ = 0;
     std::atomic<bool> cpuMode_{false};
+    std::string cpuWhy_;  // why the frames go as CPU rows, when the main process did not ask for that
     float dpr_ = 1.0f;
     std::atomic<uint64_t> presented_{0}, misses_{0}, bytesSent_{0}, gpuWaitUs_{0};
 };

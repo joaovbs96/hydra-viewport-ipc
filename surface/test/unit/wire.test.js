@@ -13,6 +13,13 @@ test('the messages to the producer', () => {
   const pid = u32(process.pid).toString('hex');
   assert.deepEqual(wire.welcome(view, true), withHeader(101, hex(`01000000 ${pid} 00050000 d0020000 0000a03f 01 01`)));
   assert.deepEqual(wire.welcome({ ...view, visible: false }, false).subarray(-2), hex('00 00'));
+  const caps = wire.CAP_CPU | wire.CAP_IOSURFACE;
+  assert.deepEqual(wire.welcome(view, false, 2, caps), withHeader(101, hex(`02000000 ${pid} 00050000 d0020000 0000a03f 00 01 06000000`)));
+  const target = { path: '/s', node: 'card', formats: [{ fourcc: 0x34325241, modifier: 0n }, { fourcc: 0x34325241, modifier: 0x0100000000000001n }] };
+  const tail = '0200 2f73 0400 63617264 0200 41523234 0000000000000000 41523234 0100000000000001';
+  assert.deepEqual(wire.welcome(view, false, 2, wire.CAP_CPU | wire.CAP_DMABUF, target).subarray(8 + 22), hex(`0a000000 ${tail}`));
+  const long = { path: 'p'.repeat(108), node: 'n'.repeat(256), formats: Array(2000).fill(target.formats[0]) };
+  assert.equal(wire.welcome(view, false, 2, wire.CAP_DMABUF, long).length, 8 + 26 + 2 + 2 + 2 + 12 * 1024);
   assert.deepEqual(wire.release(7, 3), withHeader(102, hex('07000000 03000000')));
   const event = { kind: 1, button: 2, mods: 5, buttons: 4, x: 10.5, y: 20.25, dx: -1, dy: 0.5, key: 'Shift' };
   const key = `5368696674 ${'00'.repeat(19)}`;
@@ -21,7 +28,9 @@ test('the messages to the producer', () => {
   assert.deepEqual([true, false].map(wire.visibility), [withHeader(105, hex('01')), withHeader(105, hex('00'))]);
   assert.deepEqual(wire.ready(), withHeader(106, hex('')));
   assert.deepEqual(wire.app(Buffer.from('any')), withHeader(107, Buffer.from('any')));
-  assert.deepEqual([true, false].map(wire.setMode), [withHeader(108, hex('01')), withHeader(108, hex('00'))]);
+  assert.deepEqual([wire.setMode(true), wire.setMode(false)], [withHeader(108, hex('01')), withHeader(108, hex('00'))]);
+  assert.deepEqual(wire.setMode(true, 'any'), withHeader(108, hex('01 616e79')));
+  assert.equal(wire.setMode(true, `a${'é'.repeat(200)}`).toString('utf8', 9), `a${'é'.repeat(99)}`);
   assert.deepEqual(wire.quit(), withHeader(109, hex('')));
 });
 
