@@ -49,7 +49,7 @@ test('the render node is that of the card that draws the page', (t) => {
   assert.throws(() => share.renderNode(nvidia, [...both, '/dev/dri/renderD131'], folder), /^Error: 2 graphics cards/);
 });
 
-test('the open render nodes of a process', (t) => {
+test('the open render nodes of a process', { skip: process.platform === 'win32' }, (t) => {  // reads links as /proc has them
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'hvp-proc-'));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   fs.mkdirSync(path.join(folder, '7/fd'), { recursive: true });
